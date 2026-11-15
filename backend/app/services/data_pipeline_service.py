@@ -31,6 +31,7 @@ from app.core.market_dispatcher import (
 )
 from app.data_sources.base import BaseDataSource, DataKind, MarketRegion
 from app.data_sources.fallback import DataSourceFallback
+from app.data_sources.tw.finmind_anomaly import FinmindGapTracker
 from app.repos.financials_repo import FinancialsRepository
 from app.repos.market_repo import MarketRepository
 from app.repos.news_repo import NewsRepository
@@ -83,6 +84,23 @@ def _merge_complete(merged: dict, end: date, cal_days: set[date] | None) -> bool
         # 日曆落後 end → 須日曆已知交易日補齊「且」merged 自身達到 end，否則續問較新來源
         return cal_covered and heuristic_ok
     return heuristic_ok
+
+
+def _gap_tracker(dataset: str, symbol: str, cal_days: set[date] | None) -> FinmindGapTracker:
+    """建 finmind 缺日追蹤器（開關讀設定；關閉時 report 為 no-op）。"""
+    from app.core.config import settings
+
+    return FinmindGapTracker(
+        dataset=dataset,
+        symbol=symbol,
+        cal_days=cal_days,
+        enabled=bool(getattr(settings, "FINMIND_ANOMALY_REPORT_ENABLED", True)),
+    )
+
+
+def _provided_by(by_source: dict[str, list[dict[str, Any]]]) -> dict[date, str]:
+    """{日期: 實際提供該日的來源}（由逐來源分批結構反推）。"""
+    return {r["date"]: name for name, batch in by_source.items() for r in batch if r.get("date")}
 
 
 class DataPipelineService:
@@ -165,6 +183,7 @@ class DataPipelineService:
         cal_days = await self._trading_days(start, end)  # 實際交易日曆（精準缺口偵測）
         merged: dict[Any, dict[str, Any]] = {}
         used_names: list[str] = []
+        gaps = _gap_tracker("TaiwanStockPrice", symbol, cal_days)
         for src in sources:
             if _merge_complete(merged, end, cal_days):
                 break  # 已涵蓋到 end，不必再問後面的來源（省配額）
@@ -178,6 +197,7 @@ class DataPipelineService:
                     exc_info=True,
                 )
                 continue
+            gaps.saw(src, df)
             if df is None or df.empty:
                 continue
             added = 0
@@ -195,6 +215,9 @@ class DataPipelineService:
         if not merged:
             logger.info("data_pipeline.sync_ohlcv.empty", symbol=symbol, market=market)
             return 0
+
+        # finmind_local 缺、別的來源有 → 回報 finmind 自動複查重抓（best-effort，永不拋例外）
+        await gaps.report({d: r["_source"] for d, r in merged.items()})
 
         # 逐來源分批寫入，讓 source 欄位標的是「該列實際的來源」而非整批一個值
         by_source: dict[str, list[dict[str, Any]]] = {}
@@ -302,6 +325,7 @@ class DataPipelineService:
         cal_days = await self._trading_days(start, end)  # 實際交易日曆（精準缺口偵測）
         merged: dict[Any, dict[str, Any]] = {}
         by_source: dict[str, list[dict[str, Any]]] = {}
+        gaps = _gap_tracker("TaiwanStockMarginPurchaseShortSale", symbol, cal_days)
         for src in sources:
             if _merge_complete(merged, end, cal_days):
                 break
@@ -315,6 +339,7 @@ class DataPipelineService:
                     exc_info=True,
                 )
                 continue
+            gaps.saw(src, df)
             if df is None or df.empty:
                 continue
             for r in df.to_dict(orient="records"):
@@ -327,6 +352,7 @@ class DataPipelineService:
 
         if not merged:
             return 0
+        await gaps.report(_provided_by(by_source))
         n = 0
         for name, batch in by_source.items():
             n += await self.market_repo.upsert_margin(batch, source=name, commit=True)
@@ -518,6 +544,7 @@ class DataPipelineService:
         cal_days = await self._trading_days(start, end)  # 實際交易日曆（精準缺口偵測）
         merged: dict[Any, dict[str, Any]] = {}
         by_source: dict[str, list[dict[str, Any]]] = {}
+        gaps = _gap_tracker("TaiwanStockInstitutionalInvestorsBuySell", symbol, cal_days)
         for src in sources:
             if _merge_complete(merged, end, cal_days):
                 break  # 已涵蓋到 end
@@ -531,6 +558,7 @@ class DataPipelineService:
                     exc_info=True,
                 )
                 continue
+            gaps.saw(src, df)
             if df is None or df.empty:
                 continue
             for r in df.to_dict(orient="records"):
@@ -543,6 +571,7 @@ class DataPipelineService:
 
         if not merged:
             return 0
+        await gaps.report(_provided_by(by_source))
 
         n = 0
         for name, batch in by_source.items():

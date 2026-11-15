@@ -123,6 +123,36 @@ class FinMindLocalSource(BaseDataSource):
                     await conn.close()
         return []  # pragma: no cover
 
+    async def report_anomaly(
+        self,
+        *,
+        reporter: str,
+        dataset: str,
+        date_from: date,
+        date_to: date,
+        kind: str,
+        symbol: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> int | None:
+        """經 finmind 的 `meta.report_data_anomaly()` 投遞資料異常，回收件編號。
+
+        finmind 端的 SECURITY DEFINER 函式是唯一入口（驗證/去重/洗版上限都在那裡）；本端不寫任何表。
+        例外照常拋出——呼叫端（`finmind_anomaly.FinmindGapTracker`）負責吞掉並記 log。
+        """
+        import json
+
+        rows = await self._query(
+            "SELECT meta.report_data_anomaly($1, $2, $3, $4, $5, $6, $7::jsonb) AS id",
+            reporter,
+            dataset,
+            date_from,
+            date_to,
+            kind,
+            symbol,
+            json.dumps(detail or {}, ensure_ascii=False, default=str),
+        )
+        return int(rows[0]["id"]) if rows and rows[0].get("id") is not None else None
+
     async def fetch_ohlcv(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         # adjusted_close 取自 FinMind 官方還原價 taiwan_stock_price_adj（含息還原，back-adjust，
         # 最新日錨定＝raw）。LEFT JOIN：無還原價的標的（指數/權證）該欄為 NULL，下游 COALESCE 退回 close。

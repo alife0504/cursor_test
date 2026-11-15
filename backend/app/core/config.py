@@ -151,6 +151,10 @@ class Settings(BaseSettings):
     FINMIND_LOCAL_DB: str = "finmind"
     FINMIND_LOCAL_USER: str = "postgres"
     FINMIND_LOCAL_PASSWORD: SecretStr | None = None
+    # 本地庫缺資料時回報給 finmind-platform（2026-11-14）：多源合併若發現「finmind_local 缺、別的來源
+    # 有」的交易日，經 finmind 的 meta.report_data_anomaly() 投遞，資料端會複查→重抓→再複查並寫回裁決。
+    # 純通知、不寫任何資料表；失敗只記 log、絕不影響本端同步。設 false 關閉。
+    FINMIND_ANOMALY_REPORT_ENABLED: bool = True
 
     # ── tw-hawk / twofc 本地資料湖（DuckDB 檔）——補 FinMind 缺的股東會/財報公布日等 ──
     # 啟用後財報日曆會加上「股東會」事件（twofc_event_calendar，含真實 announced_at）。
