@@ -329,8 +329,8 @@ async def _async_margin_bulk(days_back: int) -> dict[str, Any]:
     retry_backoff=True,
     retry_backoff_max=60,
     max_retries=3,
-    soft_time_limit=300,
-    time_limit=420,
+    soft_time_limit=900,
+    time_limit=1200,
 )
 def sync_stock_metrics_tw() -> dict[str, Any]:
     """刷新 stock_metrics 每檔最新指標快照（PE/殖利率/PBR/市值/RSI/EPS 成長）——選股篩選器用。"""
