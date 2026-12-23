@@ -143,7 +143,11 @@ class DataPipelineService:
                 ),
                 {"s": start, "e": end},
             )
-            return {r[0] for r in rows}
+            days = {r[0] for r in rows}
+            # 立刻結束讀取交易：接下來的外部抓取可能長達數分鐘，交易若一直開著會被
+            # idle_in_transaction_session_timeout 切斷 → 寫入時「connection is closed」。
+            await self.session.commit()
+            return days
         return set()
 
     @classmethod
