@@ -127,7 +127,10 @@ class OHLCVRepository(BaseRepository):
                 "high": stmt.excluded.high,
                 "low": stmt.excluded.low,
                 "close": stmt.excluded.close,
-                "adjusted_close": stmt.excluded.adjusted_close,
+                # 來源沒給還原價（台股各源）時保留既有值，避免日K re-sync 把還原價抹成 NULL
+                "adjusted_close": func.coalesce(
+                    stmt.excluded.adjusted_close, StockPrice.adjusted_close
+                ),
                 "volume": stmt.excluded.volume,
                 "turnover": stmt.excluded.turnover,
                 "source": stmt.excluded.source,
