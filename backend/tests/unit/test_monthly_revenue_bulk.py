@@ -68,15 +68,16 @@ def _fake_engine_sm(session):
     return SimpleNamespace(dispose=AsyncMock()), MagicMock(return_value=cm)
 
 
-async def test_growth_sql_casts_nullable_param(monkeypatch) -> None:
-    """since_year=None 時 asyncpg 無法推斷裸參數型別（AmbiguousParameterError）→ 必須顯式 CAST。"""
+async def test_growth_runs_per_year_without_nullable_param(monkeypatch) -> None:
+    """裸 NULL 參數會讓 asyncpg 拋 AmbiguousParameterError；全表一次重算會撞 statement_timeout。"""
     session = SimpleNamespace(
-        execute=AsyncMock(return_value=SimpleNamespace(rowcount=0)), commit=AsyncMock()
+        execute=AsyncMock(return_value=SimpleNamespace(rowcount=5)), commit=AsyncMock()
     )
     monkeypatch.setattr(financial, "_new_engine_sm", lambda: _fake_engine_sm(session))
-    await financial._async_derive_revenue_growth(None)
-    sql = str(session.execute.await_args.args[0])
-    assert sql.count(":since_year") == sql.count("CAST(:since_year AS integer)") == 2
+    res = await financial._async_derive_revenue_growth(None)
+    years = [c.args[1]["year"] for c in session.execute.await_args_list]
+    assert len(years) == 2 and years[1] == years[0] + 1
+    assert res["updated_rows"] == 10
 
 
 async def test_calendar_extends_with_own_dates_when_lake_is_stale(monkeypatch) -> None:

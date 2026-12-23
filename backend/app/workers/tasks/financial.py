@@ -299,8 +299,8 @@ def sync_margin_tw() -> dict[str, Any]:
     retry_backoff_max=120,
     retry_jitter=True,
     max_retries=3,
-    soft_time_limit=180,
-    time_limit=300,
+    soft_time_limit=600,
+    time_limit=900,
 )
 def sync_margin_bulk_tw(days_back: int = 10) -> dict[str, Any]:
     """全市場融資融券（FinMind 不帶 data_id → 單日回整個市場，逐日查）。
@@ -511,12 +511,16 @@ def derive_monthly_revenue_growth_tw(since_year: int | None = None) -> dict[str,
     - 冪等：只在數字有變動時更新；成長率為衍生欄位，隨 revenue 修正一併重算。
 
     Args:
-        since_year: 只重算該年（含）之後；None＝全部回填。
+        since_year: 只重算該年（含）之後；None＝去年起（涵蓋例行更新與近期更正）。
+            逐年一句 UPDATE：全表一次重算（40 萬列以上）會撞 statement_timeout。
     """
     return asyncio.run(_async_derive_revenue_growth(since_year))
 
 
 async def _async_derive_revenue_growth(since_year: int | None) -> dict[str, Any]:
+    this_year = datetime.now(UTC).year
+    if since_year is None:
+        since_year = this_year - 1
     engine, sm = _new_engine_sm()
     upd = text(
         """
@@ -549,14 +553,16 @@ async def _async_derive_revenue_growth(since_year: int | None) -> dict[str, Any]
                  (SELECT sum(p.revenue) s FROM monthly_revenue p
                     WHERE p.symbol = m.symbol AND p.year = m.year - 1 AND p.month <= m.month) py
           )
-        WHERE (CAST(:since_year AS integer) IS NULL OR m.year >= CAST(:since_year AS integer))
+        WHERE m.year = :year
         """
     )
     try:
         async with sm() as session:
-            res = await session.execute(upd, {"since_year": since_year})
-            await session.commit()
-        updated = res.rowcount or 0
+            updated = 0
+            for year in range(since_year, this_year + 1):
+                res = await session.execute(upd, {"year": year})
+                await session.commit()
+                updated += res.rowcount or 0
         logger.info("monthly_revenue.growth_derived since_year=%s updated=%d", since_year, updated)
         return {"since_year": since_year, "updated_rows": updated}
     finally:

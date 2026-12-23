@@ -179,8 +179,8 @@ TW_INDEX_IDS: dict[str, str] = {"TAIEX": "TAIEX", "TPEX": "TPEx"}
 
 @celery_app.task(
     name="app.workers.tasks.sync_ohlcv.sync_index_tw",
-    soft_time_limit=180,
-    time_limit=300,
+    soft_time_limit=600,
+    time_limit=900,
 )
 def sync_index_tw(days_back: int = 30) -> dict[str, Any]:
     """同步大盤指數（加權 TAIEX / 櫃買 TPEX）OHLCV。
