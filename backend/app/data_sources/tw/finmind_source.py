@@ -50,6 +50,10 @@ def _parse_news_dt(v: Any) -> Any:
     return dt.replace(tzinfo=ZoneInfo("Asia/Taipei")) if dt.tzinfo is None else dt
 
 
+# 逐檔查「全部歷史」時的起日（早於 FinMind 台股財報/營收的最早資料）
+FULL_HISTORY_START = "1990-01-01"
+
+
 @register_data_source
 class FinMindSource(BaseDataSource):
     """FinMind API。"""
@@ -169,6 +173,9 @@ class FinMindSource(BaseDataSource):
         if year is not None:
             params["start_date"] = f"{year}-01-01"
             params["end_date"] = f"{year}-12-31"
+        else:
+            # start_date 為 API 必填：缺少時一律回 400（備援形同失效，還會觸發斷路器）
+            params["start_date"] = FULL_HISTORY_START
         data = await self._call(**params)
         return [self._normalize_financial(row) for row in data]
 
@@ -393,6 +400,46 @@ class FinMindSource(BaseDataSource):
         self._check_bulk_failures(failed_days, attempted, "margin")
         return out
 
+    async def fetch_adjusted_close(
+        self, *, day: date | None = None, symbol: str | None = None, start: date | None = None
+    ) -> list[tuple[str, date, Decimal]]:
+        """官方還原收盤價 (symbol, date, close)。
+
+        給 day → 該日全市場（1 次請求）；給 symbol + start → 該檔自 start 起的完整序列。
+        """
+        params: dict[str, Any] = {"dataset": "TaiwanStockPriceAdj"}
+        if symbol is not None and start is not None:
+            params |= {"data_id": symbol, "start_date": start.isoformat()}
+        elif day is not None:
+            params["start_date"] = day.isoformat()
+        else:
+            raise ValueError("fetch_adjusted_close 需提供 day 或 symbol+start")
+        out: list[tuple[str, date, Decimal]] = []
+        for r in await self._call(**params):
+            close = _to_decimal_or_none(r.get("close"))
+            if r.get("stock_id") and r.get("date") and close is not None:
+                out.append((r["stock_id"], date.fromisoformat(str(r["date"])[:10]), close))
+        return out
+
+    async def fetch_all_monthly_revenue(self, months: list[date]) -> list[dict[str, Any]]:
+        """全市場月營收（不帶 data_id → 單一公布月回整個市場，每月只需 1 次請求）。
+
+        Args:
+            months: 「公布月」的月初日。FinMind 的 date＝營收月的次月 1 日
+                （例：2026-12-01 → 2026 年 11 月營收）。
+        """
+        out: list[dict[str, Any]] = []
+        failed: list[str] = []
+        for m in months:
+            try:
+                data = await self._call(dataset="TaiwanStockMonthRevenue", start_date=m.isoformat())
+            except (AuthError, RateLimitError, ExternalServiceError):
+                failed.append(m.isoformat())
+                continue
+            out.extend(self._normalize_monthly_revenue(row) for row in data)
+        self._check_bulk_failures(failed, len(months), "monthly_revenue")
+        return out
+
     async def fetch_monthly_revenue(
         self, symbol: str, *, year: int | None = None
     ) -> list[dict[str, Any]]:
@@ -403,6 +450,9 @@ class FinMindSource(BaseDataSource):
         if year is not None:
             params["start_date"] = f"{year}-01-01"
             params["end_date"] = f"{year}-12-31"
+        else:
+            # start_date 為 API 必填：缺少時一律回 400（備援形同失效，還會觸發斷路器）
+            params["start_date"] = FULL_HISTORY_START
         data = await self._call(**params)
         return [self._normalize_monthly_revenue(row) for row in data]
 

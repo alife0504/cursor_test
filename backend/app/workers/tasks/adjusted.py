@@ -7,6 +7,8 @@
 設計：
 - 讀本地一次（date >= 我方 stock_prices 最小日），Python 依 stock_id 分組，逐標的用
   `unnest` 成對陣列做批次 UPDATE（只改 adjusted_close 有變動的列，冪等）。
+- 上游湖落後時改以 FinMind API 補尾段（見 `_extend_from_api`）；API 失敗則整個任務失敗、
+  不寫入，避免以過期湖值蓋掉已重算的歷史。
 - 還原價會隨新除權息「回溯重算歷史」→ 本任務排程每日重跑，保持 adjusted_close 最新。
 - 指數（TAIEX/TPEX）、權證、美股在 adj 表無對應 → 該欄維持 NULL，下游 COALESCE 退回 close。
 """
@@ -16,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from datetime import date
+from decimal import Decimal
 from typing import Any
 
 from celery.utils.log import get_task_logger
@@ -25,9 +28,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import settings
 from app.core.database import make_worker_engine
+from app.core.errors import AppError
 from app.workers.celery_app import celery_app
 
 logger = get_task_logger(__name__)
+
+
+# 錨點比對容差：還原價最多 6 位小數，未發生還原事件時兩邊應相同（僅容許尾差）
+ANCHOR_TOLERANCE = Decimal("0.001")
 
 
 def _new_engine_sm():
@@ -37,8 +45,9 @@ def _new_engine_sm():
 
 @celery_app.task(
     name="app.workers.tasks.adjusted.sync_adjusted_close_tw",
-    soft_time_limit=600,
-    time_limit=900,
+    # 上游湖落後時需向 API 補尾段＋重抓除權息標的（2 秒 1 次，約 170 次請求）
+    soft_time_limit=1500,
+    time_limit=1800,
     max_retries=0,
 )
 def sync_adjusted_close_tw(since: str | None = None) -> dict[str, Any]:
@@ -49,6 +58,61 @@ def sync_adjusted_close_tw(since: str | None = None) -> dict[str, Any]:
     """
     since_d = date.fromisoformat(since) if since else None
     return asyncio.run(_async_sync_adjusted_close(since_d))
+
+
+async def _extend_from_api(
+    by_sym: dict[str, tuple[list, list]],
+    our_syms: set[str],
+    lake_last: date,
+    tail_days: list[date],
+    since: date,
+) -> int:
+    """就地把 by_sym 補到最新交易日，回傳補齊的標的數。
+
+    還原價是「向後還原」：除權息/分割後整段歷史會重算，直接在舊序列後面接新值會造成假跳空
+    （0053 一拆八：181.6 → 22.7）。故以 lake_last 當天為錨：
+    - 兩邊錨值一致 → 期間無還原事件，直接接上尾段；
+    - 不一致或缺錨 → 向 API 重抓整段取代；重抓失敗則該檔本輪不動（保留 DB 既有的一致序列）。
+    """
+    from app.data_sources.tw.finmind_source import FinMindSource
+
+    api = FinMindSource(settings)
+    anchor = {s: c for s, _, c in await api.fetch_adjusted_close(day=lake_last)}
+    tail: dict[str, tuple[list, list]] = defaultdict(lambda: ([], []))
+    for day in tail_days:
+        for sym, d, close in await api.fetch_adjusted_close(day=day):
+            if sym in our_syms:
+                tail[sym][0].append(d)
+                tail[sym][1].append(close)
+
+    filled = 0
+    failed: list[str] = []
+    for sym, (dates, closes) in tail.items():
+        old_dates, old_closes = by_sym.get(sym, ([], []))
+        lake_close = next(
+            (c for d, c in zip(old_dates, old_closes, strict=True) if d == lake_last), None
+        )
+        api_close = anchor.get(sym)
+        if (
+            lake_close is not None
+            and api_close is not None
+            and abs(Decimal(str(lake_close)) - api_close) <= ANCHOR_TOLERANCE
+        ):
+            by_sym[sym] = (old_dates + dates, old_closes + closes)
+        else:
+            try:
+                full = await api.fetch_adjusted_close(symbol=sym, start=since)
+            except AppError:
+                full = []
+            if not full:
+                failed.append(sym)
+                by_sym.pop(sym, None)
+                continue
+            by_sym[sym] = ([d for _, d, _ in full], [c for _, _, c in full])
+        filled += 1
+    if failed:
+        logger.warning("adjusted_close.rebase_failed count=%d sample=%s", len(failed), failed[:10])
+    return filled
 
 
 async def _async_sync_adjusted_close(since: date | None) -> dict[str, Any]:
@@ -64,7 +128,14 @@ async def _async_sync_adjusted_close(since: date | None) -> dict[str, Any]:
         # 我方台股標的 + 起始日
         async with sm() as s:
             our_syms = set(
-                (await s.execute(text("SELECT DISTINCT symbol FROM stock_prices"))).scalars().all()
+                (
+                    await s.execute(
+                        # 原為 SELECT DISTINCT ... FROM stock_prices：全表掃描會撞 statement_timeout
+                        text("SELECT symbol FROM stock_list WHERE market IN ('TWSE', 'TPEX')")
+                    )
+                )
+                .scalars()
+                .all()
             )
             if since is None:
                 since = await s.scalar(text("SELECT min(date) FROM stock_prices"))
@@ -82,6 +153,25 @@ async def _async_sync_adjusted_close(since: date | None) -> dict[str, Any]:
             if sid in our_syms and r["close"] is not None:
                 by_sym[sid][0].append(r["date"])
                 by_sym[sid][1].append(r["close"])
+
+        # 本地庫落後時，以 FinMind API 補「湖最新日之後」的還原價
+        api_filled = 0
+        lake_last = max((r["date"] for r in adj_rows), default=None)
+        if lake_last is not None:
+            async with sm() as s:
+                tail_days = list(
+                    (
+                        await s.execute(
+                            text(
+                                "SELECT date FROM stock_prices WHERE symbol = 'TAIEX' "
+                                "AND date > :last ORDER BY date"
+                            ),
+                            {"last": lake_last},
+                        )
+                    ).scalars()
+                )
+            if tail_days:
+                api_filled = await _extend_from_api(by_sym, our_syms, lake_last, tail_days, since)
 
         # 逐標的 unnest 成對陣列批次 UPDATE（只改有變動的列）
         # 顯式 ARRAY bindparam：避免 SQLAlchemy 把 list 當 IN 展開；asyncpg 正確編碼為 PG 陣列。
@@ -105,11 +195,17 @@ async def _async_sync_adjusted_close(since: date | None) -> dict[str, Any]:
             await s.commit()
 
         logger.info(
-            "adjusted_close.done since=%s symbols=%d updated_rows=%d",
+            "adjusted_close.done since=%s symbols=%d updated_rows=%d api_filled=%d",
             since,
             len(by_sym),
             updated,
+            api_filled,
         )
-        return {"since": str(since), "symbols": len(by_sym), "updated_rows": updated}
+        return {
+            "since": str(since),
+            "symbols": len(by_sym),
+            "updated_rows": updated,
+            "api_filled": api_filled,
+        }
     finally:
         await engine.dispose()

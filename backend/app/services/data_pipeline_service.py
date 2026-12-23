@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 
@@ -476,6 +477,33 @@ class DataPipelineService:
             year=year,
             written=n,
         )
+        return n
+
+    async def sync_monthly_revenue_bulk(self, *, months_back: int = 3) -> int:
+        """全市場月營收（FinMind API，每月 1 次請求）。
+
+        逐檔路徑以 finmind_local 為第一順位，只要本地庫「有舊資料」就算成功，不會再問 API；
+        上游湖停更時會靜默停在舊月份（2026-12 實例：任務全綠但缺 11 月）。此處直接向 API 取
+        最近數月，與本地庫是否落後無關。只寫 active 個股。
+        """
+        from app.core.config import settings
+        from app.data_sources.tw.finmind_source import FinMindSource
+
+        cur = datetime.now(ZoneInfo("Asia/Taipei")).date().replace(day=1)
+        months: list[date] = []
+        for _ in range(max(1, months_back)):
+            months.append(cur)
+            cur = (cur - timedelta(days=1)).replace(day=1)
+        rows = await FinMindSource(settings).fetch_all_monthly_revenue(months)
+        active = set(await self.market_repo.get_active_symbols("TWSE")) | set(
+            await self.market_repo.get_active_symbols("TPEX")
+        )
+        batch = [{**r, "source": "finmind"} for r in rows if r.get("symbol") in active]
+        n = 0
+        # 每列 11 個綁定參數；分批避開 PostgreSQL 單句 32767 參數上限
+        for i in range(0, len(batch), 1000):
+            n += await self.financials_repo.upsert_monthly_revenue(batch[i : i + 1000], commit=True)
+        logger.info("data_pipeline.sync_monthly_revenue_bulk.done", fetched=len(rows), written=n)
         return n
 
     async def sync_financial(

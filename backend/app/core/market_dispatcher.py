@@ -56,7 +56,8 @@ US_MARKETS: frozenset[Market] = frozenset({Market.NASDAQ, Market.NYSE, Market.AM
 # - 4 碼：一般股（2330 / 0050）、特別股（2884A、0050B）
 # - 5 碼：常見 ETF（00878、00713）、含字母後綴變體
 # - 6 碼：較長 ETF（006208）、權證 + 字母（030001、043333P）
-TW_SYMBOL_PATTERN = re.compile(r"^[0-9]{4,6}[A-Z]?$")
+# - 特別股多期別：字母後再帶 1 位數字（2887Z1）
+TW_SYMBOL_PATTERN = re.compile(r"^[0-9]{4,6}([A-Z][0-9]?)?$")
 
 # US 1~5 碼大寫字母 + 可選 .X 後綴（BRK.B / RDS.A / BF.B 等 dual class）
 US_SYMBOL_PATTERN = re.compile(r"^[A-Z]{1,5}(\.[A-Z])?$")

@@ -298,6 +298,9 @@ def sync_trading_calendar_tw() -> dict[str, Any]:
 
     來源＝finmind-platform bronze.taiwan_stock_price 中「市場性有價格」(>500 檔)的日期，
     自然排除颱風/臨時休市（那些日子全市場無成交）。供資料缺口偵測與 N 交易日計算。
+
+    上游湖停更時，以我方 stock_prices 的同一判準（>500 檔有成交）補足「湖最新日之後」的日期，
+    避免日曆跟著凍結（2026-11-20 起停更 33 天的實例）。
     """
     return asyncio.run(_async_sync_trading_calendar())
 
@@ -317,8 +320,8 @@ async def _async_sync_trading_calendar() -> dict[str, Any]:
         "SELECT date FROM bronze.taiwan_stock_price "
         "GROUP BY date HAVING count(*) > 500 ORDER BY date"
     )
-    dates = [r["date"] for r in rows]
-    if not dates:
+    lake_dates = [r["date"] for r in rows]
+    if not lake_dates:
         return {"skipped": "no_trading_days"}
 
     engine = make_worker_engine(settings.postgres_dsn_rw, name="sync_calendar")
@@ -327,12 +330,24 @@ async def _async_sync_trading_calendar() -> dict[str, Any]:
         "INSERT INTO trading_calendar (date, market) "
         "SELECT unnest(:dates), 'TW' ON CONFLICT (date, market) DO NOTHING"
     ).bindparams(bindparam("dates", type_=ARRAY(Date)))
+    own = text(
+        "SELECT p.date FROM stock_prices p JOIN stock_list l ON l.symbol = p.symbol "
+        "WHERE l.market IN ('TWSE', 'TPEX') AND p.volume > 0 AND p.date > :last "
+        "GROUP BY p.date HAVING count(*) > 500 ORDER BY p.date"
+    )
     try:
         async with sm() as session:
+            own_dates = list((await session.execute(own, {"last": lake_dates[-1]})).scalars())
+            dates = lake_dates + own_dates
             res = await session.execute(ins, {"dates": dates})
             await session.commit()
         inserted = res.rowcount or 0
-        logger.info("trading_calendar.done trading_days=%d inserted=%d", len(dates), inserted)
+        logger.info(
+            "trading_calendar.done trading_days=%d inserted=%d own_dates=%d",
+            len(dates),
+            inserted,
+            len(own_dates),
+        )
         return {"trading_days": len(dates), "inserted": inserted}
     finally:
         await engine.dispose()

@@ -549,7 +549,7 @@ async def _async_derive_revenue_growth(since_year: int | None) -> dict[str, Any]
                  (SELECT sum(p.revenue) s FROM monthly_revenue p
                     WHERE p.symbol = m.symbol AND p.year = m.year - 1 AND p.month <= m.month) py
           )
-        WHERE (:since_year IS NULL OR m.year >= :since_year)
+        WHERE (CAST(:since_year AS integer) IS NULL OR m.year >= CAST(:since_year AS integer))
         """
     )
     try:
@@ -559,6 +559,32 @@ async def _async_derive_revenue_growth(since_year: int | None) -> dict[str, Any]
         updated = res.rowcount or 0
         logger.info("monthly_revenue.growth_derived since_year=%s updated=%d", since_year, updated)
         return {"since_year": since_year, "updated_rows": updated}
+    finally:
+        await engine.dispose()
+
+
+@celery_app.task(
+    name="app.workers.tasks.financial.sync_monthly_revenue_bulk_tw",
+    autoretry_for=(httpx.HTTPError, httpx.TimeoutException),
+    retry_backoff=2,
+    retry_backoff_max=120,
+    retry_jitter=True,
+    max_retries=3,
+    soft_time_limit=300,
+    time_limit=420,
+)
+def sync_monthly_revenue_bulk_tw(months_back: int = 3) -> dict[str, Any]:
+    """全市場月營收（FinMind API，每月 1 次請求），補本地庫落後時缺的最新月份。"""
+    return asyncio.run(_async_monthly_revenue_bulk(months_back))
+
+
+async def _async_monthly_revenue_bulk(months_back: int) -> dict[str, Any]:
+    engine, sm = _new_engine_sm()
+    try:
+        async with sm() as session:
+            service = DataPipelineService(sources_by_kind=get_tw_sources(settings), session=session)
+            written = await service.sync_monthly_revenue_bulk(months_back=months_back)
+        return {"months_back": months_back, "written": int(written)}
     finally:
         await engine.dispose()
 
@@ -574,6 +600,7 @@ __all__ = [
     "sync_margin_one",
     "sync_margin_tw",
     "sync_monthly_revenue",
+    "sync_monthly_revenue_bulk_tw",
     "sync_monthly_revenue_one",
     "sync_quarterly_financial_one",
     "sync_quarterly_financial_us",
