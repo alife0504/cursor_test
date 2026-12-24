@@ -47,17 +47,17 @@ ENV NODE_ENV=production \
     HOSTNAME=0.0.0.0
 
 # Next.js standalone-less:複製必要產物；node_modules 改用「僅正式依賴」的 prod-deps。
-COPY --from=builder /app/public ./public
-COPY --from=builder /app/.next ./.next
-COPY --from=prod-deps /app/node_modules ./node_modules
-COPY --from=builder /app/package.json ./package.json
+COPY --chown=node:node --from=builder /app/public ./public
+COPY --chown=node:node --from=builder /app/.next ./.next
+COPY --chown=node:node --from=prod-deps /app/node_modules ./node_modules
+COPY --chown=node:node --from=builder /app/package.json ./package.json
 # next start 會讀執行期設定；缺少時 poweredByHeader:false 等選項不生效
-COPY --from=builder /app/next.config.mjs ./next.config.mjs
+COPY --chown=node:node --from=builder /app/next.config.mjs ./next.config.mjs
 
 # 非 root user：node:22-alpine 內建 node(uid/gid 1000)，直接沿用
 # （原本另建 nextjs:1000 會與內建 node 的 gid 1000 衝突 → "gid 1000 in use"）。
-# chown /app 讓 next start 能寫 .next/cache。
-RUN chown -R node:node /app
+# COPY --chown（免逐檔 chown -R，省十幾分鐘）讓 next start 能寫 .next/cache。
+RUN chown node:node /app
 USER node
 
 EXPOSE 3000

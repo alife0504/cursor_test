@@ -121,6 +121,9 @@ def test_prod_env_rejects_localhost_cors() -> None:
                 APP_ENV="prod",
                 CSP_PROD_ENABLED=True,
                 CORS_ORIGINS=["http://localhost:3000"],
+                # 明確給金鑰，否則無 .env 時會先被「prod 缺 API key」擋下
+                LLM_DEFAULT_PROVIDER="google",
+                GOOGLE_API_KEY="test-key",  # pragma: allowlist secret
             )
         )
     assert "localhost" in str(exc_info.value)
