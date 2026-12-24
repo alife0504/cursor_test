@@ -1,7 +1,7 @@
 version: 2
 updates:
-  - package-ecosystem: "pip"
-    directory: "/"
+  - package-ecosystem: "uv"
+    directory: "/backend"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -19,6 +19,15 @@ updates:
       dev-dependencies:
         dependency-type: "development"
 
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "security"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -27,7 +36,9 @@ updates:
       - "ci"
 
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/backend"
+      - "/frontend"
     schedule:
       interval: "weekly"
     labels:

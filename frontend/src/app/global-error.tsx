@@ -43,6 +43,8 @@ export default function GlobalError({
             >
               重新載入
             </button>
+            {/* 刻意用原生連結整頁重載：根 layout 已崩潰，用戶端導航無法復原 */}
+            {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
             <a
               href="/"
               className="inline-flex h-9 items-center justify-center rounded-lg border border-border bg-background px-4 text-sm font-medium transition-colors hover:bg-muted"

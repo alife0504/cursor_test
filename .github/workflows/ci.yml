@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, "phase/**"]
+    branches: [main, master, big-refactor, "phase/**"]
   pull_request:
     branches: [main, master]
 
