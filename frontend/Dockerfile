@@ -51,6 +51,8 @@ COPY --from=builder /app/public ./public
 COPY --from=builder /app/.next ./.next
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=builder /app/package.json ./package.json
+# next start 會讀執行期設定；缺少時 poweredByHeader:false 等選項不生效
+COPY --from=builder /app/next.config.mjs ./next.config.mjs
 
 # 非 root user：node:22-alpine 內建 node(uid/gid 1000)，直接沿用
 # （原本另建 nextjs:1000 會與內建 node 的 gid 1000 衝突 → "gid 1000 in use"）。
