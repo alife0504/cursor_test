@@ -33,4 +33,15 @@ describe("<Breadcrumbs />", () => {
     expect(screen.getByText("AI 分析")).toBeInTheDocument();
     expect(screen.getByText("詳情")).toBeInTheDocument();
   });
+
+  test.each([
+    ["/market/overview", "市場"],
+    ["/admin/users", "管理"],
+    ["/analysis/history", "AI 分析"],
+  ])("%s 的分類層「%s」沒有頁面，不得是連結", (path, label) => {
+    pathRef.value = path;
+    render(<Breadcrumbs />);
+    expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: label })).toBeNull();
+  });
 });

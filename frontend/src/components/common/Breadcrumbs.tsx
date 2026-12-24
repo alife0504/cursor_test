@@ -43,6 +43,17 @@ const LABELS: Record<string, string> = {
   pipeline: "資料管線",
 };
 
+/** 純分類、沒有對應頁面的路徑：只顯示文字，做成連結會導向 404 */
+const GROUP_PATHS = new Set([
+  "/market",
+  "/screener",
+  "/analysis",
+  "/statistics",
+  "/portfolio",
+  "/news",
+  "/admin",
+]);
+
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -110,6 +121,8 @@ export function Breadcrumbs({
             <span aria-current="page" className="font-medium text-foreground">
               {c.label}
             </span>
+          ) : GROUP_PATHS.has(c.href) ? (
+            <span className="px-1 py-0.5">{c.label}</span>
           ) : (
             <Link
               href={c.href}
