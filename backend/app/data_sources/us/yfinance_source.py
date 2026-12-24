@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import math
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -28,6 +29,19 @@ from app.core.logging_config import get_logger
 from app.data_sources.base import BaseDataSource, DataKind, MarketRegion, register_data_source
 
 logger = get_logger(__name__)
+
+_NY = ZoneInfo("America/New_York")
+# 16:00 收盤，留 15 分鐘給收盤競價與 Yahoo 更新
+_US_BAR_FINAL_AT = time(16, 15)
+
+
+def _last_final_us_date(now: datetime | None = None) -> date:
+    """已收盤、日 K 不會再變動的最後日期（美東）。
+
+    盤中 Yahoo 會回傳當日「未完成」的日 K，存入會被當成收盤價使用。
+    """
+    ny = (now or datetime.now(_NY)).astimezone(_NY)
+    return ny.date() if ny.time() >= _US_BAR_FINAL_AT else ny.date() - timedelta(days=1)
 
 
 @register_data_source
@@ -62,13 +76,16 @@ class YFinanceSource(BaseDataSource):
         normalized_symbol = self._normalize_symbol(symbol)
 
         # yfinance end 是 exclusive，+1 day
+        end = min(end, _last_final_us_date())  # 排除未收盤的當日 K
         end_exclusive = end + timedelta(days=1)
 
-        df = await self._run_sync(
-            lambda: self._yf_download(
-                normalized_symbol, start.isoformat(), end_exclusive.isoformat()
+        df = None
+        if start <= end:
+            df = await self._run_sync(
+                lambda: self._yf_download(
+                    normalized_symbol, start.isoformat(), end_exclusive.isoformat()
+                )
             )
-        )
         if df is None or df.empty:
             raise NotFoundError(
                 message_zh=f"yfinance 找不到 {symbol} 的 OHLCV 資料",

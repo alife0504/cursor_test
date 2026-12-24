@@ -185,3 +185,40 @@ async def test_fetch_company_info_returns_normalized_dict(
     assert result["name"] == "Apple Inc."
     assert result["industry"] == "Consumer Electronics"
     assert result["employees"] == 161000
+
+
+@pytest.mark.parametrize(
+    ("now_utc", "expected"),
+    [
+        ("2026-12-23T18:00:00+00:00", "2026-12-22"),  # 美東 13:00 盤中
+        ("2026-12-23T21:10:00+00:00", "2026-12-22"),  # 16:10 尚在緩衝
+        ("2026-12-23T21:30:00+00:00", "2026-12-23"),  # 16:30＝冬令排程（台北 05:30）
+        ("2026-07-01T21:30:00+00:00", "2026-07-01"),  # 夏令 17:30
+    ],
+)
+def test_last_final_us_date_excludes_unclosed_bar(now_utc: str, expected: str) -> None:
+    from datetime import datetime
+
+    from app.data_sources.us.yfinance_source import _last_final_us_date
+
+    assert _last_final_us_date(datetime.fromisoformat(now_utc)).isoformat() == expected
+
+
+async def test_fetch_ohlcv_never_requests_unclosed_day(monkeypatch) -> None:
+    from datetime import date
+
+    from app.core.errors import NotFoundError
+    from app.data_sources.us import yfinance_source as mod
+
+    calls: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(mod, "_last_final_us_date", lambda: date(2026, 12, 22))
+    monkeypatch.setattr(
+        mod.YFinanceSource, "_yf_download", staticmethod(lambda *a: calls.append(a))
+    )
+    src = mod.YFinanceSource(settings=None)
+    with pytest.raises(NotFoundError):
+        await src.fetch_ohlcv("AAPL", date(2026, 12, 20), date(2026, 12, 23))
+    assert calls == [("AAPL", "2026-12-20", "2026-12-23")]  # end 為 exclusive → 只到 12/22
+    with pytest.raises(NotFoundError):
+        await src.fetch_ohlcv("AAPL", date(2026, 12, 23), date(2026, 12, 23))
+    assert len(calls) == 1  # 只要求未收盤日 → 不發請求
