@@ -6,7 +6,6 @@ on:
   pull_request:
     branches: [main, master]
 
-
 jobs:
   lint-backend:
     name: Backend Lint (ruff)
@@ -83,6 +82,15 @@ jobs:
       - name: Sync dependencies
         working-directory: backend
         run: uv sync --frozen
+      # 設定類別要求這些欄位必填；每次隨機產生，只活在這次執行，與任何真實環境無關
+      - name: Generate throwaway settings
+        run: |
+          for k in SECRET_KEY DATA_ENCRYPTION_KEY POSTGRES_SUPERUSER_PASSWORD \
+                   TA_MIGRATION_PASSWORD TA_SERVICE_RW_PASSWORD TA_AGENT_RO_PASSWORD \
+                   REDIS_PASSWORD QDRANT_API_KEY; do
+            v=$(openssl rand -base64 48 | tr -d '\n' | tr '+/' '-_')
+            echo "$k=$v" >> "$GITHUB_ENV"
+          done
       # 只跑 unit：integration 會寫入／刪除真實代號資料，需專用測試庫
       - name: Run unit tests
         working-directory: backend
