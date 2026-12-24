@@ -1,17 +1,10 @@
 import type { Metadata } from "next";
-import { Noto_Sans_TC } from "next/font/google";
 
 import { Providers } from "@/lib/providers";
-import { cn } from "@/lib/utils";
 
+// 字型隨套件自帶：next/font/google 建置時要連 Google，回應異常會讓整個建置失敗
+import "@fontsource-variable/noto-sans-tc";
 import "./globals.css";
-
-const notoSansTC = Noto_Sans_TC({
-  subsets: ["latin"],
-  weight: ["400", "500", "700"],
-  variable: "--font-sans",
-  display: "swap",
-});
 
 export const metadata: Metadata = {
   title: "TradingAgents-TW",
@@ -25,12 +18,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="zh-TW" suppressHydrationWarning>
-      <body
-        className={cn(
-          notoSansTC.variable,
-          "min-h-screen bg-background font-sans antialiased",
-        )}
-      >
+      <body className="min-h-screen bg-background font-sans antialiased">
         <Providers>{children}</Providers>
       </body>
     </html>

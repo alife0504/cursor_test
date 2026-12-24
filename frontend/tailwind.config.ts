@@ -141,7 +141,7 @@ const config: Config = {
         "3": "3px",
       },
       fontFamily: {
-        sans: ["var(--font-sans)", "ui-sans-serif", "system-ui"],
+        sans: ["Noto Sans TC Variable", "ui-sans-serif", "system-ui"],
         mono: ["ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
       },
       boxShadow: {
