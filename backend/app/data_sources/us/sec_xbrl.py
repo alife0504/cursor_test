@@ -13,11 +13,12 @@
 
 from __future__ import annotations
 
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
+
+from defusedxml.ElementTree import fromstring as safe_fromstring
 
 FORMS = frozenset({"10-Q", "10-K", "10-Q/A", "10-K/A", "10-QT", "10-KT"})
 # 單季天數：COST/PEP 等 52/53 週制公司有 12 週與 16~17 週的季度
@@ -303,9 +304,7 @@ def merge_instance(facts: dict[str, Any], xml: bytes, *, accn: str, form: str, f
     SEC 的彙總 API 偶爾漏收個別申報（2026-12 實測 AEP/C/CEG/EXC/ROST 缺 1~3 季），
     申報本身是齊的。只取不帶維度（segment/scenario）的合併報表數字。
     """
-    if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:  # XBRL 不含 DTD；拒絕以防實體展開攻擊
-        raise ValueError("XBRL 檔含 DTD，拒絕解析")
-    root = ET.fromstring(xml)  # noqa: S314 - 已排除 DTD/ENTITY
+    root = safe_fromstring(xml, forbid_dtd=True)  # XBRL 不含 DTD；拒絕以防實體展開攻擊
     periods: dict[str, dict[str, str]] = {}
     units: dict[str, str] = {}
     for el in root:

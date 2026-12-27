@@ -50,6 +50,7 @@ dependencies = [
     "pyarrow>=23.0.1,<25",
     "aiolimiter>=1.1,<2.0",
     "feedparser>=6.0,<7.0",
+    "defusedxml>=0.7.1,<1.0",
     "beautifulsoup4>=4.12,<5.0",
     "lxml>=5.2,<7.0",
     # P6：美股資料源（yfinance 同步包，async wrap；Alpha Vantage/Finnhub/SEC EDGAR 用 httpx）

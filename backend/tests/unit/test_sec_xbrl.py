@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+from defusedxml.common import DTDForbidden
 
 from app.data_sources.us.sec_xbrl import (
     _Fact,
@@ -278,6 +279,9 @@ def test_merge_instance_ignores_segment_values() -> None:
     assert known_accessions(facts) == {"n1"}
 
 
-def test_merge_instance_rejects_dtd() -> None:
-    with pytest.raises(ValueError, match="DTD"):
-        merge_instance({}, b"<!DOCTYPE a><a/>", accn="n", form="10-Q", filed="2026-10-28")
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_merge_instance_rejects_dtd(encoding: str) -> None:
+    """以解析器判定而非比對位元組，換編碼也不能繞過。"""
+    xml = f'<?xml version="1.0" encoding="{encoding}"?><!DOCTYPE a><a/>'.encode(encoding)
+    with pytest.raises(DTDForbidden):
+        merge_instance({}, xml, accn="n", form="10-Q", filed="2026-10-28")
