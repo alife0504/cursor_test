@@ -7,7 +7,7 @@
 #
 # 恢復原則（由輕到重，連續異常才動手，避免與部署/冷啟動互相干擾）：
 #   Docker Desktop 沒在跑        → 啟動它
-#   容器缺席或停止（連續 2 次）   → compose up（不重建、不改動執行中的容器）
+#   容器缺席或停止（60 秒後複查） → compose up（不重建、不改動執行中的容器）
 #   容器在跑但網頁無回應（3 次）  → 只重啟該容器
 #   引擎程序在、但無回應          → 只記錄：重啟引擎會中斷同機其他專案，不自動執行
 #
@@ -56,6 +56,14 @@ function Invoke-Docker([string]$arguments, [int]$timeoutSec) {
     return @{ Code = $p.ExitCode; Out = $out.Result; Err = $err.Result }
 }
 
+# 應執行而未執行的容器；查詢失敗時回空（不可把「查不到」當成「全部停了」）
+function Get-Missing {
+    $ps = Invoke-Docker "ps --format {{.Names}}" 60
+    if ($ps.Code -ne 0) { Write-Log "容器清單查詢失敗：$($ps.Err.Trim())"; return }
+    $running = $ps.Out -split "`r?`n"
+    $containers | Where-Object { $running -notcontains $_ }
+}
+
 function Test-Http([string]$url) {
     try {
         return (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 20).StatusCode -eq 200
@@ -90,10 +98,18 @@ try {
     }
 
     # ── 1. Docker 引擎 ──
-    $info = Invoke-Docker "info --format {{.ServerVersion}}" 30
+    # 主機忙碌時單次查詢可能超過 30 秒（2026-12-27 演練實測）→ 同一輪內重試，不可一次就放棄
+    $dockerProcess = "Docker Desktop", "com.docker.backend"
+    foreach ($try in 1..3) {
+        $info = Invoke-Docker "version --format {{.Server.Version}}" 45
+        if ($info.Code -eq 0) { break }
+        if (-not (Get-Process $dockerProcess -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Seconds 10
+    }
     if ($info.Code -ne 0) {
         $n = Add-Fail "engine"
-        if (-not (Get-Process "Docker Desktop", "com.docker.backend" -ErrorAction SilentlyContinue)) {
+        Write-Log "Docker 引擎查詢失敗（第 $n 次）：$($info.Err.Trim())"
+        if (-not (Get-Process $dockerProcess -ErrorAction SilentlyContinue)) {
             Write-Log "Docker Desktop 未執行 → 啟動"
             Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
         } elseif ($n -ge 3) {
@@ -105,16 +121,19 @@ try {
     Clear-Fail "engine"
 
     # ── 2. 容器 ──
-    $running = (Invoke-Docker "ps --format {{.Names}}" 30).Out -split "`r?`n"
-    $missing = @($containers | Where-Object { $running -notcontains $_ })
+    $missing = @(Get-Missing)
+    if ($missing.Count -gt 0) {
+        Write-Log "容器未執行：$($missing -join ', ')，60 秒後複查"
+        Start-Sleep -Seconds 60
+        # 複查期間可能剛開始部署
+        if (Test-Path $pauseFile) { exit 0 }
+        $missing = @(Get-Missing)
+    }
     if ($missing.Count -gt 0) {
         $n = Add-Fail "containers"
-        Write-Log "容器未執行（第 $n 次）：$($missing -join ', ')"
-        if ($n -ge 2) {
-            $up = Invoke-Docker "compose --profile frontend --profile monitoring up -d --no-build --no-recreate" 400
-            Write-Log "compose up → exit=$($up.Code)"
-            if ($up.Code -ne 0) { Write-Log $up.Err.Trim() }
-        }
+        $up = Invoke-Docker "compose --profile frontend --profile monitoring up -d --no-build --no-recreate" 400
+        Write-Log "自動啟動（第 $n 次）：$($missing -join ', ') → exit=$($up.Code)"
+        if ($up.Code -ne 0) { Write-Log $up.Err.Trim() }
         Save-State
         exit 1
     }
