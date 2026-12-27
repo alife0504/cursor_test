@@ -16,6 +16,7 @@ import json
 from datetime import date as date_type
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -83,6 +84,20 @@ def _intraday_session(sym: str, as_of: str) -> tuple[str | None, str]:
     if 9 * 60 <= minutes <= 13 * 60 + 30:
         return d.isoformat(), "day"
     return d.isoformat(), "closed"
+
+
+def _intraday_may_trade(sym: str, now: datetime) -> bool:
+    """以時鐘判斷 `sym` 此刻是否可能有盤（台北時間，前後各留 5~10 分鐘緩衝）。
+
+    用於抓取**之前**略過休市時段；是否為假日仍由快照的 as_of 判定。
+    台指全夜盤跨午夜，週五夜盤延續到週六 05:00。
+    """
+    wd, m = now.weekday(), now.hour * 60 + now.minute
+    if sym != "TXF":
+        return wd < 5 and 8 * 60 + 55 <= m <= 13 * 60 + 40
+    if m <= 5 * 60 + 10:  # 夜盤尾：屬前一日開的盤，故為週二～週六凌晨
+        return 1 <= wd <= 5
+    return wd < 5 and (8 * 60 + 40 <= m <= 13 * 60 + 55 or m >= 14 * 60 + 55)
 
 
 def _intraday_sort_key(time_str: str) -> int:
@@ -466,6 +481,8 @@ class MarketService:
         sym = (symbol or "").upper()
         if sym not in ("TAIEX", "TXF"):
             return
+        if not _intraday_may_trade(sym, datetime.now(ZoneInfo("Asia/Taipei"))):
+            return  # 休市不對外抓取，免得整夜／整個週末空打並佔住 worker
         quote, as_of = await self._intraday_snapshot(sym)
         if not quote or not as_of:
             return

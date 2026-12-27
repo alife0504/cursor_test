@@ -125,6 +125,11 @@ class AlphaVantageSource(BaseDataSource):
     # ── 內部 ──────────────────────────────────────────────
 
     @property
+    def is_configured(self) -> bool:
+        key = self.settings.ALPHA_VANTAGE_API_KEY
+        return bool(key and key.get_secret_value())
+
+    @property
     def api_key(self) -> str:
         key = self.settings.ALPHA_VANTAGE_API_KEY
         value = key.get_secret_value() if key is not None else ""

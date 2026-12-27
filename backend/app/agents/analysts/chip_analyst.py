@@ -11,7 +11,7 @@ v1.1 正名：原 `SentimentAnalyst` 名稱誤植（實作一直是籌碼面）�
 from __future__ import annotations
 
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, ClassVar
 
 from app.agents.base_analyst import BaseAnalyst, register_analyst
@@ -95,16 +95,16 @@ class ChipAnalyst(BaseAnalyst):
             symbol=symbol,
             company_name=company.get("name") or symbol,
             industry=company.get("industry") or "未提供",
-            foreign_buy=_fmt(agg.get("foreign_buy"), int_=True),
-            foreign_sell=_fmt(agg.get("foreign_sell"), int_=True),
-            foreign_net=_fmt(agg.get("foreign_net"), int_=True),
-            trust_buy=_fmt(agg.get("trust_buy"), int_=True),
-            trust_sell=_fmt(agg.get("trust_sell"), int_=True),
-            trust_net=_fmt(agg.get("trust_net"), int_=True),
-            dealer_buy=_fmt(agg.get("dealer_buy"), int_=True),
-            dealer_sell=_fmt(agg.get("dealer_sell"), int_=True),
-            dealer_net=_fmt(agg.get("dealer_net"), int_=True),
-            total_net=_fmt(agg.get("total_net"), int_=True),
+            foreign_buy=_fmt_lots(agg.get("foreign_buy")),
+            foreign_sell=_fmt_lots(agg.get("foreign_sell")),
+            foreign_net=_fmt_lots(agg.get("foreign_net")),
+            trust_buy=_fmt_lots(agg.get("trust_buy")),
+            trust_sell=_fmt_lots(agg.get("trust_sell")),
+            trust_net=_fmt_lots(agg.get("trust_net")),
+            dealer_buy=_fmt_lots(agg.get("dealer_buy")),
+            dealer_sell=_fmt_lots(agg.get("dealer_sell")),
+            dealer_net=_fmt_lots(agg.get("dealer_net")),
+            total_net=_fmt_lots(agg.get("total_net")),
             institutional_table=_format_inst_table(institutional[-10:]),
             margin_balance_start=_fmt(agg.get("margin_balance_start"), int_=True),
             margin_balance_end=_fmt(agg.get("margin_balance_end"), int_=True),
@@ -277,7 +277,7 @@ def _format_chip_momentum(mo: dict[str, Any]) -> str:
     if mo.get("trust_streak"):
         parts.append(f"投信連續 {mo['trust_streak']} 日{mo.get('trust_streak_dir')}")
     if mo.get("foreign_net_5d") is not None:
-        parts.append(f"外資近5日淨額 {_fmt(mo.get('foreign_net_5d'), int_=True)}")
+        parts.append(f"外資近5日淨額 {_fmt_lots(mo.get('foreign_net_5d'))} 張")
     if mo.get("margin_trend"):
         parts.append(f"融資餘額{mo['margin_trend']}")
     return "；".join(parts) if parts else "資料不足"
@@ -305,11 +305,24 @@ def _fmt(v: Any, *, int_: bool = False) -> str:
         return str(v)
 
 
+def _fmt_lots(shares: Any) -> str:
+    """股 → 張（÷1000，四捨五入）。
+
+    institutional_trading 存的是「股」，margin_trading 存的是「張」；提示一律以張呈現，
+    否則法人量會比融資券放大 1000 倍，誤導 LLM 判讀。
+    """
+    d = _d(shares)
+    if d is None:
+        return "無資料"
+    lots = int((d / 1000).to_integral_value(rounding=ROUND_HALF_UP))
+    return f"{lots:,}"
+
+
 def _format_inst_table(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "(無三大法人資料)"
     lines = [
-        "| 日期 | 外資淨 | 投信淨 | 自營商淨 | 合計淨 |",
+        "| 日期 | 外資淨(張) | 投信淨(張) | 自營商淨(張) | 合計淨(張) |",
         "|---|---|---|---|---|",
     ]
     for r in rows:
@@ -317,7 +330,8 @@ def _format_inst_table(rows: list[dict[str, Any]]) -> str:
         tn = _d(r.get("trust_net")) or Decimal("0")
         dn = _d(r.get("dealer_net")) or Decimal("0")
         lines.append(
-            f"| {r.get('date', '')} | {fn:,.0f} | {tn:,.0f} | {dn:,.0f} | {fn + tn + dn:,.0f} |"
+            f"| {r.get('date', '')} | {_fmt_lots(fn)} | {_fmt_lots(tn)} | "
+            f"{_fmt_lots(dn)} | {_fmt_lots(fn + tn + dn)} |"
         )
     return "\n".join(lines)
 
@@ -326,7 +340,7 @@ def _format_margin_table(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "(無融資融券資料)"
     lines = [
-        "| 日期 | 融資餘額 | 融資增減 | 融券餘額 | 融券增減 |",
+        "| 日期 | 融資餘額(張) | 融資增減(張) | 融券餘額(張) | 融券增減(張) |",
         "|---|---|---|---|---|",
     ]
     for r in rows:

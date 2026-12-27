@@ -192,6 +192,8 @@ class DataPipelineService:
         for src in sources:
             if _merge_complete(merged, end, cal_days):
                 break  # 已涵蓋到 end，不必再問後面的來源（省配額）
+            if not getattr(src, "is_configured", True):
+                continue  # 選配來源未設金鑰：必然失敗，略過以免堆疊訊息淹沒真正的錯誤
             try:
                 df = await src.fetch_ohlcv(symbol, start, end)
             except Exception:  # 單一來源失敗不影響其他

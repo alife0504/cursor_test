@@ -7,7 +7,7 @@
 ## 近 60 日價量摘要
 - 期間：{date_start} ~ {date_end}
 - 收盤價區間：最低 {price_low} / 最高 {price_high} / 最新 {price_last}
-- 平均成交量（日）：{avg_volume}
+- 平均成交量（日）：{avg_volume} 股（下方表格成交量單位同為「股」；1 張＝1,000 股）
 - 累計漲跌幅：{cum_return_pct}%
 
 ## 技術指標（後端已計算，**請直接引用，不要重算**）

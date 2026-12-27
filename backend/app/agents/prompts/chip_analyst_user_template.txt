@@ -3,7 +3,7 @@
 - 名稱：{company_name}
 - 產業：{industry}
 
-## 近 30 日三大法人買賣超摘要
+## 近 30 日三大法人買賣超摘要（單位：張，1 張＝1,000 股）
 - 外資：累積 {foreign_net} 張（買 {foreign_buy} / 賣 {foreign_sell}）
 - 投信：累積 {trust_net} 張（買 {trust_buy} / 賣 {trust_sell}）
 - 自營商：累積 {dealer_net} 張（買 {dealer_buy} / 賣 {dealer_sell}）
@@ -30,4 +30,4 @@
 
 ## 你的任務
 請依上述資料，產出籌碼面分析。
-**最後輸出**：繁體中文綜述 + ```json``` 區塊（符合 SentimentAnalysisResult schema）。
+**最後輸出**：繁體中文綜述 + ```json``` 區塊（符合 ChipAnalysisResult schema）。
