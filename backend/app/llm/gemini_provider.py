@@ -1,12 +1,11 @@
-"""GeminiProvider — Google Gemini 2.0 Flash 預設。
+"""GeminiProvider — Google Gemini 3.5 Flash-Lite 預設。
 
 依 PLAN.md 第 14.4 章 + 第 20.4 章（Gemini embedding 也是預設）。
 
 設計：
 - 用 `langchain-google-genai.ChatGoogleGenerativeAI` 封裝 API call。
-- Pricing 表（2026-05 來源：https://ai.google.dev/pricing）：
-    gemini-2.0-flash：input $0.10/1M, output $0.40/1M
-    gemini-1.5-pro：input $1.25/1M, output $5.00/1M（large context）
+- Pricing 表見下方 `pricing`（官方頁 https://aistudio.google.com/docs/pricing，2026-12-27 核對）。
+- temperature 仍會帶入，但 3.5 Flash-Lite 起的新模型由 Google 端忽略（固定取樣）。
 - token 計數延用 tiktoken gpt-4 encoder（誤差 ~10%，PLAN 14.9 已知陷阱）。
 - health_check：判斷 `GOOGLE_API_KEY` 是否設定（不打 API，避免 startup 燒 quota）。
 
@@ -36,13 +35,13 @@ logger = get_logger(__name__)
 
 @register_llm_provider
 class GeminiProvider(BaseLLMProvider):
-    """Google Gemini provider（預設 gemini-2.0-flash）。"""
+    """Google Gemini provider（預設 gemini-3.5-flash-lite）。"""
 
     name: ClassVar[str] = "google"
-    default_model: ClassVar[str] = "gemini-2.5-flash"
+    default_model: ClassVar[str] = "gemini-3.5-flash-lite"
 
     # Pricing：(input_per_1k_usd, output_per_1k_usd)
-    # 來源：https://ai.google.dev/pricing（2026-05 抓取）
+    # 來源：官方定價頁（2026-12-27 核對）；舊模型保留供歷史用量計價
     # 注意：原表是 per 1M tokens；這裡換算 per 1k（除以 1000）
     pricing: ClassVar[dict[str, tuple[Decimal, Decimal]]] = {
         # gemini-2.0-flash：$0.10/1M input, $0.40/1M output
@@ -51,12 +50,16 @@ class GeminiProvider(BaseLLMProvider):
         "gemini-1.5-flash": (Decimal("0.000075"), Decimal("0.0003")),
         # gemini-1.5-pro：$1.25/1M input, $5.00/1M output
         "gemini-1.5-pro": (Decimal("0.00125"), Decimal("0.005")),
-        # gemini-2.5-flash：$0.30/1M input, $2.50/1M output
+        # gemini-3.5-flash-lite：$0.30/1M input, $2.50/1M output
+        "gemini-3.5-flash-lite": (Decimal("0.0003"), Decimal("0.0025")),
+        # gemini-3.6-flash：$1.50/1M input, $7.50/1M output（2027-01-01 起；此前半價，寧可高估）
+        "gemini-3.6-flash": (Decimal("0.0015"), Decimal("0.0075")),
+        # gemini-2.5-flash：2026-12-01 起由 Google 轉由 3.5-flash-lite 服務並以其費率計價
         "gemini-2.5-flash": (Decimal("0.0003"), Decimal("0.0025")),
         # gemini-2.5-flash-lite：$0.10/1M input, $0.40/1M output
         "gemini-2.5-flash-lite": (Decimal("0.0001"), Decimal("0.0004")),
-        # gemini-3.5-flash（若 API 已開放；暫沿用 2.5-flash 定價估算）
-        "gemini-3.5-flash": (Decimal("0.0003"), Decimal("0.0025")),
+        # gemini-3.5-flash：Google 已轉由 3.6-flash 服務
+        "gemini-3.5-flash": (Decimal("0.0015"), Decimal("0.0075")),
     }
 
     def __init__(self, settings: Settings) -> None:

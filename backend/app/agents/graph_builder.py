@@ -454,7 +454,7 @@ def build_initial_state(
     analysis_id: str,
     trace_id: str,
     analyst_types: list[str] | None = None,
-    llm_model: str = "gemini-2.5-flash",
+    llm_model: str = "gemini-3.5-flash-lite",
     debate_rounds: int = 1,
     user_id: str = "",
     agent_models: dict[str, str] | None = None,

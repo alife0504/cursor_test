@@ -64,7 +64,7 @@ class AgentState(TypedDict, total=False):
     debate_rounds: int
     """Bull/Bear 辯論輪次（P13 才使用）。"""
     llm_model: str
-    """LLM 模型 ID（預設模型；gemini-2.5-flash / gpt-4o-mini / claude-haiku-4-5 等）。"""
+    """LLM 模型 ID（預設模型；gemini-3.5-flash-lite / gpt-4o-mini / claude-haiku-4-5 等）。"""
     agent_models: dict[str, str]
     """各 agent 的模型覆寫（role → model id）；缺的 role 用 llm_model 預設。
 

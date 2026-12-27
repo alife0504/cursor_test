@@ -174,7 +174,7 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: SecretStr | None = None
     MINIMAX_API_KEY: SecretStr | None = None
     LLM_DEFAULT_PROVIDER: Literal["google", "openai", "anthropic", "minimax"] = "google"
-    LLM_DEFAULT_MODEL: str = "gemini-2.5-flash"
+    LLM_DEFAULT_MODEL: str = "gemini-3.5-flash-lite"
     OPENAI_DEFAULT_MODEL: str = "gpt-4o-mini"
     ANTHROPIC_DEFAULT_MODEL: str = "claude-haiku-4-5"
     MINIMAX_DEFAULT_MODEL: str = "MiniMax-M3"

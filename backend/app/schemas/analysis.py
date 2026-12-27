@@ -17,7 +17,7 @@ from app.schemas.common import BaseSchema
 ALLOWED_ANALYST_TYPES = {"market", "sentiment", "news", "fundamental", "chip"}
 """與 ANALYST_REGISTRY 對齊。v1.1：新增 chip（籌碼面）；sentiment 正名為情緒面
 （新聞情緒聚合），原籌碼面實作改名為 chip。"""
-DEFAULT_LLM_MODEL = "gemini-2.5-flash"
+DEFAULT_LLM_MODEL = "gemini-3.5-flash-lite"
 SCREEN_LEVELS = {"low", "mid", "high"}
 """自動選股篩選等級（與前端 ScreenLevelChooser / screening_service 對齊）。
 基本 floor 永遠套用、非可選等級，故不在此。"""
