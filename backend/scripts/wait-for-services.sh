@@ -48,6 +48,20 @@ wait_for "Redis" "(echo PING | nc -w 2 $REDIS_HOST $REDIS_PORT) | grep -qE 'PONG
 # 用 curl（backend image 有裝 curl，比 wget 通用）；/healthz 不需 API key
 wait_for "Qdrant" "curl -fsS http://$QDRANT_HOST:$QDRANT_PORT/healthz -o /dev/null"
 
+# ── 外網（選用，celery beat 使用）──
+# 關機多日後開機，beat 會立刻補跑所有逾期排程；網路未通時全部會失敗。逾時仍照常啟動。
+if [ -n "${WAIT_FOR_NETWORK_SECONDS:-}" ]; then
+  net=0
+  until curl -sS -m 5 -o /dev/null https://api.finmindtrade.com 2>/dev/null; do
+    if [ "$net" -ge "$WAIT_FOR_NETWORK_SECONDS" ]; then
+      echo "⚠ 外網 ${WAIT_FOR_NETWORK_SECONDS}s 內未就緒，先行啟動"
+      break
+    fi
+    sleep 5
+    net=$((net + 10))
+  done
+fi
+
 echo ""
 echo "✅ All services ready (took ${elapsed}s)"
 echo ""

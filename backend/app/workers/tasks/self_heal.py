@@ -1,17 +1,21 @@
-"""資料自動補洞 — 每小時逐日檢查各資料集，缺哪天就自動補哪天。
+"""資料自動補洞 — 每 10 分鐘逐日檢查各資料集，缺哪天就自動補哪天。
 
 背景：主機會關機（2026-12-07 ~ 12-23 連續 16 天）。各排程只回抓固定 3~10 天，停機超過該天數
 就會留下永久缺口，而「最新日期」的新鮮度檢查在恢復更新後立刻轉綠，看不見中間的洞。
 
 做法：以「應有資料的日子」逐日比對筆數，低於近期中位數的一定比例視為缺漏，回補天數動態放大到
 最早的缺漏日。同步任務皆為冪等 upsert，重複執行無副作用。
-- 同一資料集 3 小時內只派一次；同一個缺漏日最多嘗試 3 次（美股假日沒有日曆可比，試過即認定休市）。
+- 沒有外網時不動作，不消耗嘗試次數（剛開機網路常未就緒）。
+- 同一資料集 1 小時內只派一次；同一個缺漏日每天最多嘗試 3 次，隔天繼續試。
+  美股假日沒有日曆可比，試 3 次仍無資料即視為休市，7 天後才再確認。
+- 任何排程任務「該跑而沒成功」（季報、公司資料等非逐日資料）也會補跑，見 _heal_missed_schedules。
 - 台股資料（含新聞）試滿仍缺 → 任務失敗進 DLQ，讓人看得到。
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -20,6 +24,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import redis.asyncio as redis_async
+from celery.schedules import crontab
 from celery.utils.log import get_task_logger
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -28,16 +33,27 @@ from app.core.config import settings
 from app.core.database import make_worker_engine
 from app.core.redis_client import RedisDB
 from app.workers.celery_app import celery_app
+from app.workers.last_success import OK_PREFIX, SENT_PREFIX, scheduled_tasks
 
 logger = get_task_logger(__name__)
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 LOOKBACK_DAYS = 60
-COOLDOWN_SECONDS = 3 * 3600
+COOLDOWN_SECONDS = 3600
 MAX_ATTEMPTS = 3
-ATTEMPT_TTL_SECONDS = 90 * 86400
+ATTEMPT_TTL_SECONDS = 86400
+HOLIDAY_TTL_SECONDS = 7 * 86400
+REPORT_TTL_SECONDS = 90 * 86400
+#: 排程時間過後多久仍沒成功才算漏跑；也是上次派送後的等待時間
+MISSED_GRACE = timedelta(hours=2)
+#: 任一可連即視為有外網
+PROBE_HOSTS = ("api.finmindtrade.com", "www.sec.gov")
 
 _TASKS = "app.workers.tasks"
+#: 補跑範圍：資料同步任務（不含清理、稽核與本任務）
+_DATA_TASKS = tuple(
+    f"{_TASKS}.{m}." for m in ("sync_ohlcv", "adjusted", "financial", "news_ingest")
+)
 
 
 @dataclass(frozen=True)
@@ -168,16 +184,22 @@ class _Ledger:
         """冷卻中回 False。"""
         return bool(await self.r.set(f"selfheal:cool:{key}", "1", nx=True, ex=COOLDOWN_SECONDS))
 
-    async def record(self, key: str, days: Iterable[date]) -> None:
+    async def record(self, key: str, days: Iterable[date], ttl: int = ATTEMPT_TTL_SECONDS) -> None:
         for d in days:
             name = f"selfheal:try:{key}:{d}"
             await self.r.incr(name)
-            await self.r.expire(name, ATTEMPT_TTL_SECONDS)
+            await self.r.expire(name, ttl)
 
     async def first_report(self, key: str, day: date) -> bool:
         """同一缺漏只回報一次，避免每小時重複進 DLQ。"""
         name = f"selfheal:gaveup:{key}:{day}"
-        return bool(await self.r.set(name, "1", nx=True, ex=ATTEMPT_TTL_SECONDS))
+        return bool(await self.r.set(name, "1", nx=True, ex=REPORT_TTL_SECONDS))
+
+    async def last_run(self, task: str, now: datetime) -> tuple[datetime, datetime | None]:
+        """(最後成功, 最後派送)。從未記錄過成功者以現在起算。"""
+        await self.r.set(OK_PREFIX + task, now.isoformat(), nx=True)
+        ok, sent = await self.r.mget(OK_PREFIX + task, SENT_PREFIX + task)
+        return datetime.fromisoformat(ok), datetime.fromisoformat(sent) if sent else None
 
 
 Send = Callable[[str, dict[str, Any]], Any]
@@ -212,7 +234,8 @@ async def _heal_daily(
             continue
         days_back = (now.date() - min(todo)).days + 1
         send(ds.task, {ds.arg: days_back})
-        await ledger.record(ds.key, todo)
+        ttl = HOLIDAY_TTL_SECONDS if ds.calendar == "weekday" else ATTEMPT_TTL_SECONDS
+        await ledger.record(ds.key, todo, ttl)
         report[ds.key] = {"missing": [str(d) for d in todo], ds.arg: days_back}
     return report, gave_up
 
@@ -270,12 +293,52 @@ async def _heal_snapshots(
     return report
 
 
+def is_missed(schedule: crontab, last_ok: datetime, now: datetime) -> bool:
+    """last_ok 之後是否有一次排程時間已過 MISSED_GRACE。"""
+    shifted = copy.copy(schedule)
+    shifted.nowfun = lambda: now - MISSED_GRACE
+    # crontab 以傳入時間自身的時區判斷星期幾 → 必須先轉台北
+    return bool(shifted.is_due(last_ok.astimezone(TAIPEI)).is_due)
+
+
+async def _heal_missed_schedules(ledger: _Ledger, send: Send, now: datetime) -> list[str]:
+    """補跑「排程時間已過、卻沒有成功」的任務。"""
+    out: list[str] = []
+    for task, schedule in scheduled_tasks().items():
+        if not task.startswith(_DATA_TASKS):
+            continue
+        ok, sent = await ledger.last_run(task, now)
+        if not is_missed(schedule, ok, now) or (sent and now - sent < MISSED_GRACE):
+            continue
+        key = f"sched:{task}"
+        if await ledger.attempts(key, now.date()) >= MAX_ATTEMPTS:
+            continue
+        send(task, {})
+        await ledger.record(key, [now.date()])
+        out.append(task.rsplit(".", 1)[-1])
+    return out
+
+
+async def _online() -> bool:
+    for host in PROBE_HOSTS:
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(host, 443), 8)
+        except (OSError, TimeoutError):
+            continue
+        writer.close()
+        return True
+    return False
+
+
 def _send(task: str, kwargs: dict[str, Any]) -> None:
     celery_app.send_task(task, kwargs=kwargs)
 
 
 async def run_self_heal(now: datetime | None = None, send: Send = _send) -> dict[str, Any]:
     now = now or datetime.now(TAIPEI)
+    if not await _online():
+        logger.warning("self_heal.offline 無外網，下一輪再檢查")
+        return {"offline": True}
     engine = make_worker_engine(settings.postgres_dsn_rw, name="self_heal")
     client = redis_async.Redis.from_url(
         settings.redis_url(db=RedisDB.CACHE), decode_responses=True, socket_timeout=5.0
@@ -285,6 +348,8 @@ async def run_self_heal(now: datetime | None = None, send: Send = _send) -> dict
             ledger = _Ledger(client)
             report, gave_up = await _heal_daily(session, ledger, send, now)
             report |= await _heal_snapshots(session, ledger, send, now)
+            if missed := await _heal_missed_schedules(ledger, send, now):
+                report["missed_schedules"] = missed
     finally:
         await client.aclose()
         await engine.dispose()

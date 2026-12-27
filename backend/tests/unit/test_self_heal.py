@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -13,9 +13,11 @@ from app.workers.tasks.self_heal import (
     DATASETS,
     TAIPEI,
     _heal_daily,
+    _heal_missed_schedules,
     expected_days,
     expected_revenue_month,
     find_missing,
+    is_missed,
 )
 
 pytestmark = pytest.mark.unit
@@ -33,6 +35,10 @@ class FakeLedger:
         self.tries: dict[tuple[str, date], int] = {}
         self.cooling: set[str] = set()
         self.reported: set[tuple[str, date]] = set()
+        self.runs: dict[str, tuple[datetime, datetime | None]] = {}
+
+    async def last_run(self, task: str, now: datetime) -> tuple[datetime, datetime | None]:
+        return self.runs.get(task, (now, None))
 
     async def attempts(self, key: str, day: date) -> int:
         return self.tries.get((key, day), 0)
@@ -43,7 +49,7 @@ class FakeLedger:
         self.cooling.add(key)
         return True
 
-    async def record(self, key: str, days: Any) -> None:
+    async def record(self, key: str, days: Any, ttl: int = 0) -> None:
         for d in days:
             self.tries[(key, d)] = self.tries.get((key, d), 0) + 1
 
@@ -165,3 +171,45 @@ def test_all_scheduled_tasks_are_registered() -> None:
         k for k, e in celery_app.conf.beat_schedule.items() if e["task"] not in celery_app.tasks
     }
     assert not missing
+
+
+FIN = "app.workers.tasks.financial."
+WEEKLY = FIN + "sync_quarterly_financial_tw"  # 每週日 03:00
+
+
+def test_missed_schedule_detection() -> None:
+    from app.workers.last_success import scheduled_tasks
+
+    weekly = scheduled_tasks()[WEEKLY]
+    ok = datetime(2026, 12, 13, 3, 5, tzinfo=TAIPEI)  # 週日成功
+    assert not is_missed(weekly, ok, datetime(2026, 12, 20, 2, 0, tzinfo=TAIPEI))
+    assert not is_missed(weekly, ok, datetime(2026, 12, 20, 4, 0, tzinfo=TAIPEI))  # 寬限期內
+    assert is_missed(weekly, ok, datetime(2026, 12, 20, 6, 0, tzinfo=TAIPEI))
+    assert is_missed(weekly, ok.astimezone(UTC), NOW)  # 時區表示法不影響結果
+    assert not is_missed(weekly, datetime(2026, 12, 20, 3, 5, tzinfo=TAIPEI), NOW)
+
+
+@pytest.mark.asyncio
+async def test_failed_weekly_job_is_retried_not_left_for_a_week() -> None:
+    ledger = FakeLedger()
+    sent: list[str] = []
+    old = NOW - timedelta(days=16)
+
+    ledger.runs[WEEKLY] = (old, NOW - timedelta(minutes=5))  # 開機後 beat 剛派送，仍在執行
+    assert await _heal_missed_schedules(ledger, lambda t, _k: sent.append(t), NOW) == []
+
+    ledger.runs[WEEKLY] = (old, NOW - timedelta(hours=3))  # 派送過但沒成功
+    for _ in range(5):
+        await _heal_missed_schedules(ledger, lambda t, _k: sent.append(t), NOW)
+    assert sent == [WEEKLY] * self_heal.MAX_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_offline_consumes_no_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def offline() -> bool:
+        return False
+
+    monkeypatch.setattr(self_heal, "_online", offline)
+    sent: list[str] = []
+    assert await self_heal.run_self_heal(NOW, lambda t, _k: sent.append(t)) == {"offline": True}
+    assert sent == []

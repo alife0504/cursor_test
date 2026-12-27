@@ -224,10 +224,12 @@ celery_app.conf.beat_schedule = {
         "task": "app.workers.tasks.financial.sync_quarterly_financial_us",
         "schedule": crontab(hour=12, minute=30, day_of_week="tue-sat"),
     },
-    # 自動補洞：逐日檢查各資料集，停機/上游延遲造成的缺漏自動回補（見 self_heal.py）
-    "self-heal-hourly": {
+    # 自動補洞：逐日檢查各資料集，停機/上游延遲造成的缺漏自動回補（見 self_heal.py）。
+    # 每 10 分鐘：關機多日後先補日曆、下一輪就能接著補行情；沒有缺漏時約 1 秒結束。
+    "self-heal": {
         "task": "app.workers.tasks.self_heal.self_heal_data",
-        "schedule": crontab(minute=50),
+        "schedule": crontab(minute="*/10"),
+        "options": {"expires": 540},
     },
     # Orphan cleanup 每小時（PLAN 15.4 原為每日 04:00；worker 崩潰留下的
     # status='running' 孤兒會讓前端無止境 5s 輪詢 → 改每小時，最慢 ~1.5h 內收斂）
@@ -251,5 +253,6 @@ celery_app.conf.beat_schedule = {
 # 觸發 dlq 的 signal 註冊（必須在 task module load 之前 import）
 # 這裡只 import 一次；後續 task module 不需要再 import dlq
 from app.workers import dlq as _dlq  # noqa: E402, F401  # side-effect: register signal
+from app.workers import last_success as _last_success  # noqa: E402, F401  # 同上
 
 __all__ = ["CELERY_REDIS_DB", "celery_app"]

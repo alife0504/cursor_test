@@ -259,6 +259,8 @@ services:
       REDIS_HOST: redis
       QDRANT_HOST: qdrant
       APP_ENV: dev
+      # 開機時先等外網就緒再補跑逾期排程
+      WAIT_FOR_NETWORK_SECONDS: 240
     command:
       - ./scripts/wait-for-services.sh
       - uv
