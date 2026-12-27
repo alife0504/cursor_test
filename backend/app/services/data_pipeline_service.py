@@ -523,20 +523,33 @@ class DataPipelineService:
         from app.data_sources.tw.finmind_source import FinMindSource
         from app.domain.sentiment_lexicon import classify_sentiment
 
+        source = FinMindSource(settings)
         end = datetime.now(UTC).date()
-        start = end - timedelta(days=days_back)
-        items = await FinMindSource(settings).fetch_all_news(start, end)
-        items = [it for it in items if it.get("published_at") is not None]
-        if not items:
-            return 0
-        # 情緒分類（詞典 net-score，免 LLM）——原本 sentiment 全 unknown、情緒分佈圖恆空
-        for it in items:
-            label, score = classify_sentiment(it.get("title"), it.get("summary"))
-            it["sentiment"] = label
-            it["sentiment_score"] = score
-        n = await self.news_repo.upsert_many_by_url(items, commit=True)
-        logger.info("data_pipeline.sync_news_bulk_tw.done", fetched=len(items), written=n)
-        return n
+        day = end - timedelta(days=days_back)
+        fetched = written = 0
+        failed: list[str] = []
+        # 逐日寫入：長回補時單批過大會超過 PG 參數上限，且中途失敗會整批作廢
+        while day <= end:
+            try:
+                raw = await source.fetch_all_news(day, day)
+            except AppError:
+                raw = []
+                failed.append(day.isoformat())
+            items = [it for it in raw if it.get("published_at") is not None]
+            # 情緒分類（詞典 net-score，免 LLM）——原本 sentiment 全 unknown、情緒分佈圖恆空
+            for it in items:
+                label, score = classify_sentiment(it.get("title"), it.get("summary"))
+                it["sentiment"] = label
+                it["sentiment_score"] = score
+            fetched += len(items)
+            written += await self.news_repo.upsert_many_by_url(items, commit=True)
+            day += timedelta(days=1)
+        logger.info(
+            "data_pipeline.sync_news_bulk_tw.done", fetched=fetched, written=written, failed=failed
+        )
+        if len(failed) > days_back:
+            raise ExternalServiceError(message_zh="FinMind 新聞每一天都抓取失敗", days=len(failed))
+        return written
 
     async def sync_monthly_revenue(self, symbol: str, *, year: int | None = None) -> int:
         """月營收 — TW only。"""
