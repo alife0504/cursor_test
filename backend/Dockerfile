@@ -41,6 +41,9 @@ COPY backend/pyproject.toml backend/uv.lock /app/
 # 同步依賴（frozen，依 uv.lock 嚴格）
 ENV UV_PROJECT_ENVIRONMENT=/app/.venv
 RUN uv sync --frozen --no-dev
+# `uv run` 預設會重新同步（含 dev 群組）：建置時會把 pytest 等工具裝進映像，
+# 啟動時則可能連網。環境已由上一步固定，之後一律不再同步。
+ENV UV_NO_SYNC=1
 
 # P11：安裝 Playwright chromium + 其系統 deps（必須在 uv sync 後跑、USER app 之前）
 # 將 browser binary 放在 /ms-playwright（app user 可讀），避免 root /root/.cache 權限問題。
@@ -55,8 +58,9 @@ RUN mkdir -p $PLAYWRIGHT_BROWSERS_PATH \
 COPY backend/app /app/app
 COPY backend/scripts /app/scripts
 
-# 給 app user 權限
-RUN chown -R app:app /app && chmod +x /app/scripts/wait-for-services.sh
+# app user 只需讀取程式與套件（執行期不寫 /app，見 PYTHONDONTWRITEBYTECODE 與 prod read_only），
+# 故不逐檔 chown -R（實測需 7 分鐘以上並使映像倍增）
+RUN chown app:app /app && chmod +x /app/scripts/wait-for-services.sh
 
 # celery_beat 的 schedule 持久化目錄：建成 app-owned，讓 fresh named volume 掛載時繼承此擁有權
 # （否則 Docker 預設建 root-owned → beat 以 uid 1000 寫不了 schedule 而 crash-loop）。
