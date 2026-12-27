@@ -163,6 +163,26 @@ def test_fourth_quarter_dropped_when_annual_report_recasts_history() -> None:
     assert income[4]["net_income"] == 400
 
 
+def test_mid_year_recast_drops_derived_cash_flow_only() -> None:
+    """HON 型：Q3 申報改用分拆後基準，九個月減半年會得到無意義（甚至負）的值。"""
+    facts = _facts()
+    concept = "NetCashProvidedByUsedInOperatingActivities"
+    facts["facts"]["us-gaap"][concept]["units"]["USD"].append(
+        {
+            "start": "2025-01-01",
+            "end": "2025-03-31",
+            "val": 60,
+            "accn": "a3",
+            "form": "10-Q",
+            "filed": "2025-11-01",
+        }
+    )
+    rows = parse_company_facts(facts)
+    assert _by(rows, "CF")[3]["operating_cashflow"] is None
+    assert _by(rows, "CF")[2]["operating_cashflow"] == 220
+    assert _by(rows, "IS")[3]["net_income"] == 300
+
+
 def test_later_recast_of_nine_months_does_not_corrupt_derived_quarter() -> None:
     """HON 型：一年後的 10-Q 以新基準改寫去年前九個月，去年第四季不可因此變動。"""
     facts = _facts()

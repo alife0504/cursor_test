@@ -238,27 +238,26 @@ def _eps_quarters(
 
 
 def _recast_ends(entries: list[tuple[Span, _Fact]]) -> set[date]:
-    """年報把舊期間重編過（分拆/停業部門）的會計年度末。
+    """申報當時同時重編了舊期間（分拆/停業部門）的期末日。
 
-    此時「全年 − 前九個月」混用兩種基準，相減結果無意義。
+    此時「本次累計 − 前次累計」混用兩種基準（全年減九個月、九個月減半年皆然），結果無意義。
     """
     out: set[date] = set()
     history: dict[Span, Decimal] = {}
     for accn_filed in sorted({(f.filed, f.accn) for _, f in entries}):
         batch = {span: f.value for span, f in entries if (f.filed, f.accn) == accn_filed}
-        annual = [end for (start, end) in batch if (end - start).days > 340]
         changed = any(
             history.get(span) and abs(v / history[span] - 1) > RECAST_TOLERANCE
             for span, v in batch.items()
         )
-        if annual and changed:
-            out.add(max(annual))
+        if changed:
+            out.add(max(end for _, end in batch))
         history.update(batch)
     return out
 
 
 def _flow(gaap: dict[str, Any], concept: str) -> dict[date, Decimal | None]:
-    """單季流量；第四季因重編而不可相減時為 None。"""
+    """單季流量；因重編而不可相減時為 None。"""
     entries = _durations(gaap, concept)
     recast = _recast_ends(entries)
     direct = {end for (start, end), _ in entries if _is_quarter((end - start).days)}
