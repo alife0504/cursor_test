@@ -126,7 +126,8 @@ async def test_cooldown_then_give_up_reported_once() -> None:
     ledger.cooling.clear()
     gave_up = await tick()
     assert "tw_prices 2026-12-09" in gave_up
-    assert not any(g.startswith(("us_prices", "tw_news")) for g in gave_up)  # 可能只是休市
+    assert "tw_news 2026-12-09" in gave_up  # 新聞每天都有，缺漏必須讓人看到
+    assert not any(g.startswith("us_prices") for g in gave_up)  # 可能只是美股休市
     assert await tick() == []
 
 

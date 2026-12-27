@@ -5,8 +5,8 @@
 
 做法：以「應有資料的日子」逐日比對筆數，低於近期中位數的一定比例視為缺漏，回補天數動態放大到
 最早的缺漏日。同步任務皆為冪等 upsert，重複執行無副作用。
-- 同一資料集 3 小時內只派一次；同一天最多嘗試 3 次（美股假日沒有日曆可比，試過即認定休市）。
-- 台股交易日試滿仍缺 → 任務失敗進 DLQ，讓人看得到。
+- 同一資料集 3 小時內只派一次；同一個缺漏日最多嘗試 3 次（美股假日沒有日曆可比，試過即認定休市）。
+- 台股資料（含新聞）試滿仍缺 → 任務失敗進 DLQ，讓人看得到。
 """
 
 from __future__ import annotations
@@ -206,7 +206,7 @@ async def _heal_daily(
         for d in missing:
             if await ledger.attempts(ds.key, d) < MAX_ATTEMPTS:
                 todo.append(d)
-            elif ds.calendar == "tw" and await ledger.first_report(ds.key, d):
+            elif ds.calendar != "weekday" and await ledger.first_report(ds.key, d):
                 gave_up.append(f"{ds.key} {d}")
         if not todo or not await ledger.acquire(ds.key):
             continue
