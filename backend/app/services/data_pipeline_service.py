@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 
-from app.core.errors import ValidationError
+from app.core.errors import AppError, ExternalServiceError, NotFoundError, ValidationError
 from app.core.logging_config import get_logger
 from app.core.market_dispatcher import (
     TW_MARKETS,
@@ -269,6 +269,82 @@ class DataPipelineService:
             written=n,
         )
         return n
+
+    async def sync_news_us(self, symbols: list[str]) -> dict[str, int]:
+        """美股大盤 + 逐檔新聞（Yahoo RSS）。單檔失敗不影響其他；全部失敗則拋出。"""
+        from app.core.config import settings
+        from app.data_sources.us.yahoo_rss_source import YahooRSSSource
+
+        source = YahooRSSSource(settings)
+        written = failed = fetched = 0
+        targets: list[str | None] = [None, *symbols]
+        for symbol in targets:
+            try:
+                items = await source.fetch_news(symbol)
+            except AppError as exc:
+                failed += 1
+                logger.warning("data_pipeline.sync_news_us.failed", symbol=symbol, error=str(exc))
+                continue
+            fetched += len(items)
+            written += await self.news_repo.upsert_many_by_url(items, commit=True, per_symbol=True)
+        # 半數以上失敗或完全沒內容＝來源異常，不可當成「沒有新聞」回報成功
+        if failed * 2 > len(targets) or fetched == 0:
+            raise ExternalServiceError(
+                message_zh="美股新聞來源異常", failed=failed, total=len(targets), fetched=fetched
+            )
+        return {"written": written, "fetched": fetched, "failed": failed}
+
+    async def sync_financial_us(self, symbols: list[str], *, force: bool = False) -> dict[str, Any]:
+        """美股季報（SEC EDGAR）。只重抓有新 10-Q/10-K 的公司；announced_at = 實際申報日。"""
+        from app.core.config import settings
+        from app.data_sources.us.sec_edgar_source import SECEdgarSource
+
+        source = SECEdgarSource(settings)
+        have: dict[str, date] = {
+            r[0]: r[1]
+            for r in await self.session.execute(
+                text(
+                    "SELECT symbol, max(announced_at) FROM financial_statements "
+                    "WHERE source = 'sec_edgar' GROUP BY symbol"
+                )
+            )
+        }
+        await self.session.commit()  # 外部抓取期間不佔交易
+        out: dict[str, Any] = {"written": 0, "updated": 0, "current": 0}
+        unsupported: list[str] = []
+        failed: list[str] = []
+        for symbol in symbols:
+            try:
+                filed = await source.latest_periodic_filing(symbol)
+                if filed is None:
+                    unsupported.append(symbol)
+                    continue
+                if not force and symbol in have and have[symbol] >= filed:
+                    out["current"] += 1
+                    continue
+                rows = await source.fetch_financial(symbol)
+            except NotFoundError:
+                unsupported.append(symbol)  # 已下市或 SEC 無此代號
+                continue
+            except (AppError, KeyError, ValueError, SyntaxError) as exc:
+                # SyntaxError 含 XML ParseError：單一公司的檔案格式異常不可中斷整批
+                failed.append(symbol)
+                logger.warning(
+                    "data_pipeline.sync_financial_us.failed", symbol=symbol, error=str(exc)
+                )
+                continue
+            if not rows:
+                unsupported.append(symbol)
+                continue
+            out["written"] += await self.financials_repo.upsert_statements(rows, commit=True)
+            out["updated"] += 1
+        out |= {"unsupported": unsupported, "failed": failed}
+        logger.info("data_pipeline.sync_financial_us.done", **out)
+        if len(failed) * 5 > len(symbols):
+            raise ExternalServiceError(
+                message_zh="SEC 財報抓取大量失敗", failed=len(failed), total=len(symbols)
+            )
+        return out
 
     async def sync_announcements_twse(self) -> int:
         """官方重大訊息（TWSE OpenAPI t187ap04_L，當日全市場）。
@@ -520,7 +596,13 @@ class DataPipelineService:
         year: int | None = None,
         quarter: int | None = None,
     ) -> int:
-        """抓財報 → 寫 financial_statements（IS/BS/CF）。"""
+        """抓財報 → 寫 financial_statements（IS/BS/CF）。
+
+        美股只走 SEC：yfinance / Alpha Vantage 不提供申報日（無法防止偷看未來），
+        且年報會被標成季報、覆蓋掉正確的單季數字。
+        """
+        if not _is_tw_symbol(symbol):
+            return int((await self.sync_financial_us([symbol], force=True))["written"])
         sources = self._sources_for(DataKind.FINANCIAL, market=market, symbol=symbol)
         if not sources:
             raise ValueError("DataPipelineService: 無 FINANCIAL source 註冊")

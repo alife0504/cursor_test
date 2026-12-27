@@ -70,6 +70,8 @@ celery_app: Celery = Celery(
         "app.workers.tasks.run_analysis",
         # 盤中即時走勢累積（每 10 秒）
         "app.workers.tasks.intraday",
+        # 資料自動補洞（每小時）
+        "app.workers.tasks.self_heal",
     ],
 )
 
@@ -216,6 +218,16 @@ celery_app.conf.beat_schedule = {
     "tw-quarterly-financial-weekly": {
         "task": "app.workers.tasks.financial.sync_quarterly_financial_tw",
         "schedule": crontab(hour=3, minute=0, day_of_week="sun"),
+    },
+    # 美股季報（SEC EDGAR）：SEC 收件到美東 22:00 → 台北中午後抓；只重抓有新申報的公司
+    "us-quarterly-financial-daily": {
+        "task": "app.workers.tasks.financial.sync_quarterly_financial_us",
+        "schedule": crontab(hour=12, minute=30, day_of_week="tue-sat"),
+    },
+    # 自動補洞：逐日檢查各資料集，停機/上游延遲造成的缺漏自動回補（見 self_heal.py）
+    "self-heal-hourly": {
+        "task": "app.workers.tasks.self_heal.self_heal_data",
+        "schedule": crontab(minute=50),
     },
     # Orphan cleanup 每小時（PLAN 15.4 原為每日 04:00；worker 崩潰留下的
     # status='running' 孤兒會讓前端無止境 5s 輪詢 → 改每小時，最慢 ~1.5h 內收斂）

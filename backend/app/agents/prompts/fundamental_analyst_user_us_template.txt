@@ -6,7 +6,8 @@
 - 市值（資本額；USD）：{capital}
 - 員工數：{employees}
 
-## 近 4 季財報摘要（季度由新到舊；資料源：yfinance / Alpha Vantage / SEC EDGAR）
+## 近 4 季財報摘要（由新到舊；資料源：SEC EDGAR 10-Q/10-K；單位 USD；皆為單季數字）
+年度與季別依期末日歸到最接近的**曆年季**，不是公司的會計年度季別。
 {financials_table}
 
 ## 月度營收

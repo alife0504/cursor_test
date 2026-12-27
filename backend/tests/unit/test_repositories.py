@@ -221,7 +221,7 @@ async def test_news_repo_list_by_symbol() -> None:
 async def test_news_repo_dedupe_by_url() -> None:
     """既存 URL 不應重複 insert。"""
     # 模擬 session.execute 第一次回「現有 url list」，第二次（add）不會走 execute
-    existing_urls = [("https://news.cnyes.com/x/1",)]
+    existing_urls = [("https://news.cnyes.com/x/1", None)]
     session = AsyncMock()
     result1 = MagicMock()
     result1.all.return_value = existing_urls
@@ -244,6 +244,20 @@ async def test_news_repo_dedupe_by_url() -> None:
     n = await repo.upsert_many_by_url(items)
     assert n == 1
     assert session.add.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_news_repo_per_symbol_allows_same_article_for_other_stock() -> None:
+    """美股同一篇報導可掛在多檔下；同檔仍去重。"""
+    url = "https://example.com/a"
+    result = MagicMock()
+    result.all.return_value = [(url, "AAPL")]
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=result)
+    session.add = MagicMock()
+    items = [{"symbol": s, "title": "t", "url": url} for s in ("AAPL", "NVDA", "NVDA")]
+    assert await NewsRepository(session).upsert_many_by_url(items, per_symbol=True) == 1
+    assert session.add.call_args.args[0].symbol == "NVDA"
 
 
 # ── FinancialsRepository ─────────────────────────────────

@@ -11,8 +11,7 @@ API 文件：https://www.sec.gov/edgar/sec-api-documentation
 - /submissions/CIK*.json 給 recent filings（最近 1000 筆），caller 自篩 form 類型
 - symbol → CIK 對照表用 24h cache（避免每次都打 company_tickers.json）
 
-P6 範圍：實作 fetch_announcement（10-K / 10-Q / 8-K filings），
-fetch_financial 留 NotImplementedError（XBRL 解析複雜，留給 P11+ 的 financial 分析師）。
+- 財報（fetch_financial）取 XBRL companyfacts，解析見 sec_xbrl.py；實際申報日即 PIT 邊界
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ from app.core.errors import ExternalServiceError, NotFoundError, RateLimitError
 from app.core.http_client import get_async_client
 from app.core.logging_config import get_logger
 from app.data_sources.base import BaseDataSource, DataKind, MarketRegion, register_data_source
+from app.data_sources.us.sec_xbrl import known_accessions, merge_instance, parse_company_facts
 
 logger = get_logger(__name__)
 
@@ -49,16 +49,18 @@ class SECEdgarSource(BaseDataSource):
     name = "sec_edgar"
     priority = 10  # filings 主源
     supported_regions = (MarketRegion.US,)
-    supported_kinds = (DataKind.ANNOUNCEMENT,)
+    supported_kinds = (DataKind.ANNOUNCEMENT, DataKind.FINANCIAL)
     rate_limit_per_sec = 5.0  # 官方 10/sec，保守 5
     base_url = "https://data.sec.gov"
     TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
     SUBMISSIONS_PATH = "/submissions/CIK{cik}.json"
+    FACTS_PATH = "/api/xbrl/companyfacts/CIK{cik}.json"
+    ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data"
 
     def __init__(self, settings: Any) -> None:
         super().__init__(settings)
-        # SEC EDGAR 強制要 User-Agent，內含聯絡 email
-        self._user_agent = f"TradingAgents-TW/{settings.APP_VERSION} ({settings.ADMIN_EMAIL})"
+        # SEC EDGAR 強制要 User-Agent；用通用名稱，不外送管理員信箱（個資）
+        self._user_agent = "research-client/1.0"
         self._headers = {
             "User-Agent": self._user_agent,
             "Accept": "application/json",
@@ -74,6 +76,79 @@ class SECEdgarSource(BaseDataSource):
         cik = await self._lookup_cik(symbol)
         submissions = await self._fetch_submissions(cik)
         return self._parse_filings(submissions, symbol, since=since)
+
+    async def latest_periodic_filing(self, symbol: str) -> date | None:
+        """最近一份 10-Q/10-K 的申報日；沒有（如申報 20-F 的外國發行人）回 None。"""
+        filings = self._periodic_filings(
+            await self._fetch_submissions(await self._lookup_cik(symbol))
+        )
+        return date.fromisoformat(filings[0]["filed"]) if filings else None
+
+    async def fetch_financial(
+        self, symbol: str, *, year: int | None = None, quarter: int | None = None
+    ) -> list[dict[str, Any]]:
+        """近 12 季單季財報（IS/BS/CF），含實際申報日。"""
+        cik = await self._lookup_cik(symbol)
+        filings = self._periodic_filings(await self._fetch_submissions(cik))
+        if not filings:
+            return []
+        facts = await self._get_json(f"{self.base_url}{self.FACTS_PATH.format(cik=cik)}")
+        known = known_accessions(facts)
+        # 彙總 API 漏收的近期申報 → 讀該份申報的原始 XBRL
+        for f in filings[:5]:
+            if f["accn"] in known:
+                continue
+            folder = f"{self.ARCHIVES_URL}/{int(cik)}/{f['accn'].replace('-', '')}"
+            index = await self._get_json(f"{folder}/index.json")
+            names = [i["name"] for i in index["directory"]["item"]]
+            instance = next((n for n in names if n.endswith("_htm.xml")), None)
+            if instance is None:
+                logger.warning("sec_edgar.no_instance", symbol=symbol, accession=f["accn"])
+                continue
+            xml = (await self._get(f"{folder}/{instance}")).content
+            n = merge_instance(facts, xml, accn=f["accn"], form=f["form"], filed=f["filed"])
+            logger.info("sec_edgar.instance_merged", symbol=symbol, accession=f["accn"], facts=n)
+        return [
+            {**row, "symbol": symbol.upper()}
+            for row in parse_company_facts(facts)
+            if (year is None or row["fiscal_year"] == year)
+            and (quarter is None or row["fiscal_quarter"] == quarter)
+        ]
+
+    @staticmethod
+    def _periodic_filings(submissions: dict[str, Any]) -> list[dict[str, str]]:
+        """近期 10-Q/10-K（新到舊）。"""
+        recent = ((submissions or {}).get("filings") or {}).get("recent") or {}
+        rows = zip(
+            recent.get("form") or [],
+            recent.get("accessionNumber") or [],
+            recent.get("filingDate") or [],
+            strict=False,
+        )
+        out = [{"form": f, "accn": a, "filed": d} for f, a, d in rows if f in ("10-Q", "10-K")]
+        return sorted(out, key=lambda x: x["filed"], reverse=True)
+
+    async def _get(self, url: str) -> httpx.Response:
+        async with (
+            self._rate_guard(),
+            get_async_client(
+                name=self.name, headers=self._headers, timeout=httpx.Timeout(60.0)
+            ) as client,
+        ):
+            try:
+                resp = await client.get(url)
+            except httpx.RequestError as e:
+                raise ExternalServiceError(
+                    message_zh="SEC EDGAR 連線失敗", source=self.name, error=str(e)
+                ) from e
+        self._raise_on_http_error(resp)
+        return resp
+
+    async def _get_json(self, url: str) -> dict[str, Any]:
+        try:
+            return (await self._get(url)).json()
+        except json.JSONDecodeError as e:
+            raise ExternalServiceError(message_zh="SEC EDGAR 回應非 JSON", source=self.name) from e
 
     # ── CIK lookup ───────────────────────────────────────
 

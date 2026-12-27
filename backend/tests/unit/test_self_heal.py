@@ -1,0 +1,166 @@
+"""自動補洞：缺漏判定、停機情境、派工節流。"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from app.workers.celery_app import celery_app
+from app.workers.tasks import self_heal
+from app.workers.tasks.self_heal import (
+    DATASETS,
+    TAIPEI,
+    _heal_daily,
+    expected_days,
+    expected_revenue_month,
+    find_missing,
+)
+
+pytestmark = pytest.mark.unit
+
+NOW = datetime(2026, 12, 23, 23, 50, tzinfo=TAIPEI)
+TW_DAYS = [d for d in (date(2026, 11, 1) + timedelta(days=i) for i in range(53)) if d.weekday() < 5]
+
+
+def _ds(key: str):
+    return next(d for d in DATASETS if d.key == key)
+
+
+class FakeLedger:
+    def __init__(self) -> None:
+        self.tries: dict[tuple[str, date], int] = {}
+        self.cooling: set[str] = set()
+        self.reported: set[tuple[str, date]] = set()
+
+    async def attempts(self, key: str, day: date) -> int:
+        return self.tries.get((key, day), 0)
+
+    async def acquire(self, key: str) -> bool:
+        if key in self.cooling:
+            return False
+        self.cooling.add(key)
+        return True
+
+    async def record(self, key: str, days: Any) -> None:
+        for d in days:
+            self.tries[(key, d)] = self.tries.get((key, d), 0) + 1
+
+    async def first_report(self, key: str, day: date) -> bool:
+        if (key, day) in self.reported:
+            return False
+        self.reported.add((key, day))
+        return True
+
+
+class FakeResult:
+    def __init__(self, rows: list[Any]) -> None:
+        self.rows = rows
+
+    def scalars(self) -> list[Any]:
+        return self.rows
+
+    def all(self) -> list[Any]:
+        return self.rows
+
+
+class FakeSession:
+    """交易日曆 + 各資料集筆數；outage 期間全部沒有資料。"""
+
+    def __init__(self, outage: set[date]) -> None:
+        self.outage = outage
+
+    async def execute(self, stmt: Any, params: dict[str, Any]) -> FakeResult:
+        if "trading_calendar" in str(stmt):
+            return FakeResult(TW_DAYS)
+        days = [NOW.date() - timedelta(days=i) for i in range(61)]
+        return FakeResult([(d, 1000) for d in days if d not in self.outage])
+
+
+def test_today_not_expected_before_publication() -> None:
+    noon = datetime(2026, 12, 23, 12, 0, tzinfo=TAIPEI)
+    assert expected_days(_ds("tw_prices"), TW_DAYS, noon)[-1] == date(2026, 12, 22)
+    assert expected_days(_ds("tw_prices"), TW_DAYS, NOW)[-1] == date(2026, 12, 23)
+    # 融資融券晚上才公布，當天不可判缺
+    assert expected_days(_ds("tw_margin"), TW_DAYS, NOW)[-1] == date(2026, 12, 22)
+
+
+def test_partial_day_counts_as_missing() -> None:
+    days = TW_DAYS[:5]
+    counts = dict.fromkeys(days, 2360) | {days[2]: 900}
+    assert find_missing(days, counts, 0.7) == [days[2]]
+    assert find_missing(days, {}, 0.7) == days
+
+
+@pytest.mark.asyncio
+async def test_sixteen_day_outage_is_backfilled_from_first_missing_day() -> None:
+    outage = {date(2026, 12, 8) + timedelta(days=i) for i in range(15)}
+    sent: dict[str, dict[str, Any]] = {}
+    ledger = FakeLedger()
+    report, gave_up = await _heal_daily(
+        FakeSession(outage), ledger, lambda t, k: sent.update({t: k}), NOW
+    )
+    assert set(report) == {d.key for d in DATASETS}
+    assert not gave_up
+    institutional = sent["app.workers.tasks.financial.sync_institutional_bulk_tw"]
+    assert NOW.date() - timedelta(days=institutional["days_back"]) < date(2026, 12, 8)
+
+
+@pytest.mark.asyncio
+async def test_cooldown_then_give_up_reported_once() -> None:
+    ledger = FakeLedger()
+    session = FakeSession({date(2026, 12, 9)})
+    sent: list[str] = []
+
+    async def tick() -> list[str]:
+        return (await _heal_daily(session, ledger, lambda t, _k: sent.append(t), NOW))[1]
+
+    await tick()
+    first = len(sent)
+    await tick()
+    assert len(sent) == first  # 冷卻中不重派
+    for _ in range(2):
+        ledger.cooling.clear()
+        await tick()
+    ledger.cooling.clear()
+    gave_up = await tick()
+    assert "tw_prices 2026-12-09" in gave_up
+    assert not any(g.startswith(("us_prices", "tw_news")) for g in gave_up)  # 可能只是休市
+    assert await tick() == []
+
+
+@pytest.mark.asyncio
+async def test_no_gap_no_dispatch() -> None:
+    sent: list[str] = []
+    report, gave_up = await _heal_daily(
+        FakeSession(set()), FakeLedger(), lambda t, _k: sent.append(t), NOW
+    )
+    assert (report, gave_up, sent) == ({}, [], [])
+
+
+def test_expected_revenue_month() -> None:
+    assert expected_revenue_month(date(2026, 12, 12)) == (2026, 11)
+    assert expected_revenue_month(date(2026, 12, 11)) == (2026, 10)
+    assert expected_revenue_month(date(2027, 1, 12)) == (2026, 12)
+    assert expected_revenue_month(date(2027, 1, 5)) == (2026, 11)
+
+
+def test_every_dispatched_task_exists_and_accepts_its_argument() -> None:
+    import inspect
+
+    celery_app.loader.import_default_modules()
+    for ds in DATASETS:
+        assert ds.task in celery_app.tasks, ds.key
+        assert ds.arg in inspect.signature(celery_app.tasks[ds.task].run).parameters, ds.key
+    assert self_heal.self_heal_data.name in {
+        e["task"] for e in celery_app.conf.beat_schedule.values()
+    }
+
+
+def test_all_scheduled_tasks_are_registered() -> None:
+    celery_app.loader.import_default_modules()
+    missing = {
+        k for k, e in celery_app.conf.beat_schedule.items() if e["task"] not in celery_app.tasks
+    }
+    assert not missing

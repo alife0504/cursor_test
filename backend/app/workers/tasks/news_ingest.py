@@ -20,8 +20,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import settings
 from app.core.database import make_worker_engine
+from app.core.errors import ExternalServiceError
 from app.data_sources.tw import get_tw_sources
-from app.data_sources.us import get_us_sources
+from app.repos.market_symbols import active_us_symbols
 from app.services.data_pipeline_service import DataPipelineService
 from app.workers.celery_app import celery_app
 
@@ -53,20 +54,30 @@ def ingest_tw_news(hours_back: int = 24) -> dict[str, Any]:
 
 @celery_app.task(
     name="app.workers.tasks.news_ingest.ingest_us_news",
-    autoretry_for=(httpx.HTTPError, httpx.TimeoutException),
-    retry_backoff=2,
-    retry_backoff_max=60,
+    autoretry_for=(httpx.HTTPError, httpx.TimeoutException, ExternalServiceError),
+    retry_backoff=60,
+    retry_backoff_max=600,
     retry_jitter=True,
     max_retries=3,
-    soft_time_limit=300,
-    time_limit=600,
+    soft_time_limit=900,
+    time_limit=1000,
 )
-def ingest_us_news(hours_back: int = 24) -> dict[str, Any]:
-    """抓 US 大盤新聞（最近 N 小時）→ 寫 news 表。
+def ingest_us_news() -> dict[str, Any]:
+    """美股大盤 + 全部追蹤個股新聞（Yahoo RSS，每檔最近約 20 則）。"""
+    return asyncio.run(_async_ingest_us())
 
-    來源：finnhub（priority 10）。
-    """
-    return asyncio.run(_async_ingest("NASDAQ", hours_back))
+
+async def _async_ingest_us() -> dict[str, Any]:
+    engine, sm = _new_engine_sm()
+    try:
+        async with sm() as session:
+            symbols = await active_us_symbols(session)
+            service = DataPipelineService(sources_by_kind={}, session=session)
+            result = await service.sync_news_us(symbols)
+        logger.info("news_ingest.us.done result=%s", result)
+        return result
+    finally:
+        await engine.dispose()
 
 
 @celery_app.task(
@@ -76,8 +87,9 @@ def ingest_us_news(hours_back: int = 24) -> dict[str, Any]:
     retry_backoff_max=60,
     retry_jitter=True,
     max_retries=3,
-    soft_time_limit=300,
-    time_limit=600,
+    # 逐日查詢；自動補洞最長回補 60 天
+    soft_time_limit=1100,
+    time_limit=1200,
 )
 def ingest_tw_news_bulk(days_back: int = 3) -> dict[str, Any]:
     """全市場台股新聞（FinMind TaiwanStockNews，一次抓全部）。
@@ -129,7 +141,7 @@ async def _async_ingest_announcements() -> dict[str, Any]:
 
 
 async def _async_ingest(market: str, hours_back: int) -> dict[str, Any]:
-    sources = get_tw_sources(settings) if market in ("TWSE", "TPEX") else get_us_sources(settings)
+    sources = get_tw_sources(settings)
     since_dt = datetime.now(UTC) - timedelta(hours=hours_back)
     since = since_dt.date()
 
@@ -145,16 +157,7 @@ async def _async_ingest(market: str, hours_back: int) -> dict[str, Any]:
                 # 無 NEWS source 註冊（測試環境可能發生）
                 logger.warning("news_ingest.no_source market=%s err=%s", market, e)
                 return {"market": market, "written": 0, "skipped": True}
-        if market not in ("TWSE", "TPEX") and written == 0:
-            # 美股 NEWS 來源(yfinance/finnhub)在 symbol=None 時回空 → 市場級抓取結構上永遠 0 筆。
-            # 顯式告警，避免 written=0 被當成「正常無新聞」而長期無人察覺（見審計：US 新聞永遠空白）。
-            logger.warning(
-                "news_ingest.market_level_unsupported market=%s written=0 "
-                "(US NEWS 需個股 symbol；市場級抓取尚未實作)",
-                market,
-            )
-        else:
-            logger.info("news_ingest.done market=%s written=%d", market, written)
+        logger.info("news_ingest.done market=%s written=%d", market, written)
         return {"market": market, "written": int(written)}
     finally:
         await engine.dispose()

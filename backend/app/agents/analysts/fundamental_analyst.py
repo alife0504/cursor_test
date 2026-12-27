@@ -8,6 +8,7 @@ P13 完整版：
 
 from __future__ import annotations
 
+import itertools
 import time
 from decimal import Decimal, DivisionByZero, InvalidOperation
 from typing import Any, ClassVar
@@ -181,6 +182,9 @@ def _compute_ratios(
         r for r in financials if (r.get("statement_type") or "").upper() in ("CF", "CASHFLOW")
     ]
 
+    # TTM 只在四季連續時才成立；中間缺季時相加會跨到五季以上
+    ttm_ok = _four_consecutive(is_rows)
+
     out: dict[str, Any] = {
         "pe_ratio": None,  # 缺 spot price
         "pb_ratio": None,
@@ -189,12 +193,13 @@ def _compute_ratios(
 
     eps_quarter = [_d(r.get("eps")) for r in is_rows[:4]]
     eps_quarter = [v for v in eps_quarter if v is not None]
-    if eps_quarter:
+    # TTM 必須四季齊全：少一季仍相加會把三季合計當成全年
+    if ttm_ok and len(eps_quarter) == 4:
         out["eps_ttm"] = sum(eps_quarter, Decimal("0"))
 
     ni_vals = [_d(r.get("net_income")) for r in is_rows[:4]]
     ni_vals = [v for v in ni_vals if v is not None]
-    ni_sum = sum(ni_vals, Decimal("0")) if ni_vals else None
+    ni_sum = sum(ni_vals, Decimal("0")) if ttm_ok and len(ni_vals) == 4 else None
 
     equity_vals = [_d(r.get("total_equity")) for r in bs_rows[:4]]
     equity_vals = [v for v in equity_vals if v is not None]
@@ -222,26 +227,37 @@ def _compute_ratios(
 
     # 註：CF 已在 data_pipeline 還原成「單季」基準，故四季相加才是正確的 TTM
     fcf_sum = Decimal("0")
-    fcf_has = False
+    fcf_quarters = 0
     for r in cf_rows[:4]:
         # 模型欄位是 operating_cashflow；operating_cash_flow 為其他源的別名
         ocf = _d(r.get("operating_cashflow"))
         if ocf is None:
             ocf = _d(r.get("operating_cash_flow"))
-        cx = _d(r.get("capex"))
+        payload = r.get("payload") or {}
+        cx = _d(r.get("capex") or payload.get("capex"))
+        if payload.get("period_end") and cx is None:
+            continue  # SEC 來源但未揭露資本支出：不可把營運現金流當成自由現金流
         if ocf is not None:
-            fcf_has = True
+            fcf_quarters += 1
             fcf_sum += ocf
         if cx is not None:
             fcf_sum -= abs(cx)
-    if fcf_has:
+    if fcf_quarters == 4 and _four_consecutive(cf_rows):
         out["fcf_ttm"] = fcf_sum
 
     if monthly_revenue:
         latest_m = monthly_revenue[-1]
         out["revenue_yoy_pct"] = _d(latest_m.get("revenue_yoy"))
+    elif is_rows:  # 美股無月營收：最近季 vs 去年同季（SEC 同步時算好）
+        out["revenue_yoy_pct"] = _d((is_rows[0].get("payload") or {}).get("revenue_yoy_pct"))
 
     return out
+
+
+def _four_consecutive(rows: list[dict[str, Any]]) -> bool:
+    """最近四列是否為連續四季（由新到舊）。"""
+    index = [int(r["fiscal_year"]) * 4 + int(r["fiscal_quarter"]) for r in rows[:4]]
+    return len(index) == 4 and all(a - b == 1 for a, b in itertools.pairwise(index))
 
 
 def _d(v: Any) -> Decimal | None:

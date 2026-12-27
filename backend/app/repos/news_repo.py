@@ -39,12 +39,17 @@ class NewsRepository(BaseRepository):
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
-    async def upsert_many_by_url(self, items: list[dict[str, Any]], *, commit: bool = False) -> int:
+    async def upsert_many_by_url(
+        self, items: list[dict[str, Any]], *, commit: bool = False, per_symbol: bool = False
+    ) -> int:
         """以 url 為自然 dedupe key — 同 url 視為同一則新聞。
 
         因 news_metadata 沒有 url unique constraint（vector point id 在 Qdrant），
         本方法以「查 url 是否存在 → 不存在才 insert」做去重。
         若 caller 想嚴格 atomic，可在 P6 改加 unique index。
+
+        per_symbol=True：同一篇報導可分別掛在多檔股票下（以 symbol+url 去重）。
+        美股個股 RSS 用：否則 AAPL 先收到的文章，NVDA 就永遠看不到。
 
         Returns: 新增筆數（已存在不重複 insert）。
         """
@@ -53,16 +58,17 @@ class NewsRepository(BaseRepository):
 
         # 先查現有 URL（避免 N+1，批次查一次）
         urls = [it.get("url") for it in items if it.get("url")]
-        existing_urls: set[str] = set()
+        existing_urls: set[Any] = set()
         if urls:
-            stmt = select(NewsMetadata.url).where(NewsMetadata.url.in_(urls))
+            stmt = select(NewsMetadata.url, NewsMetadata.symbol).where(NewsMetadata.url.in_(urls))
             result = await self.session.execute(stmt)
-            existing_urls = {row[0] for row in result.all() if row[0]}
+            existing_urls = {(u, s) if per_symbol else u for u, s in result.all() if u}
 
         inserted = 0
         for raw in items:
             url = raw.get("url")
-            if url and url in existing_urls:
+            key = (url, raw.get("symbol")) if per_symbol else url
+            if url and key in existing_urls:
                 continue
             entry = NewsMetadata(
                 id=raw.get("id") or uuid.uuid4(),
@@ -84,7 +90,7 @@ class NewsRepository(BaseRepository):
             self.session.add(entry)
             inserted += 1
             if url:
-                existing_urls.add(url)
+                existing_urls.add(key)
         if commit:
             await self.session.commit()
         return inserted

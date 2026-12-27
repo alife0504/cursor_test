@@ -3,7 +3,7 @@
 設計：
 - sync_monthly_revenue：fan-out 對所有 active TW symbols
 - sync_institutional_tw：fan-out 對所有 active TW symbols
-- sync_quarterly_financial_us：fan-out 對所有 active US symbols（季度 schedule，P7 task 註冊但 beat 不排定，留給 P10 manual trigger）
+- sync_quarterly_financial_us：全部追蹤美股的 SEC 季報（每日；只重抓有新申報者）
 """
 
 from __future__ import annotations
@@ -20,9 +20,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import settings
 from app.core.database import make_worker_engine
+from app.core.errors import ExternalServiceError
 from app.data_sources.tw import get_tw_sources
 from app.data_sources.us import get_us_sources
 from app.models.stock import StockList
+from app.repos.market_symbols import active_us_symbols
 from app.services.data_pipeline_service import DataPipelineService
 from app.workers.celery_app import celery_app
 
@@ -31,7 +33,6 @@ logger = get_task_logger(__name__)
 
 # fan-out batch
 TW_FIN_BATCH = 50
-US_FIN_BATCH = 50
 BATCH_COUNTDOWN_STEP = 10
 
 
@@ -246,8 +247,9 @@ def sync_institutional_tw() -> dict[str, Any]:
     retry_backoff_max=120,
     retry_jitter=True,
     max_retries=3,
-    soft_time_limit=300,
-    time_limit=420,
+    # 逐日查詢；自動補洞最長回補 60 天
+    soft_time_limit=900,
+    time_limit=1000,
 )
 def sync_institutional_bulk_tw(days_back: int = 10) -> dict[str, Any]:
     """全市場三大法人（FinMind 不帶 data_id → 單日回整個市場）。取代逐檔 fan-out。"""
@@ -399,21 +401,27 @@ def sync_quarterly_financial_tw() -> dict[str, Any]:
 
 @celery_app.task(
     name="app.workers.tasks.financial.sync_quarterly_financial_us",
-    soft_time_limit=120,
-    time_limit=180,
+    autoretry_for=(OperationalError, DBAPIError, ExternalServiceError),
+    retry_backoff=60,
+    retry_backoff_max=600,
+    max_retries=3,
+    soft_time_limit=2700,
+    time_limit=3000,
 )
-def sync_quarterly_financial_us() -> dict[str, Any]:
-    """fan-out：對所有 active US 股票排季報抓取。
+def sync_quarterly_financial_us(force: bool = False) -> dict[str, Any]:
+    """全部追蹤美股的季報（SEC EDGAR）。每日跑：只有出現新 10-Q/10-K 的公司才重抓。"""
+    return asyncio.run(_async_financial_us(force))
 
-    P7：beat 不自動排程（季度頻率，等用戶手動觸發或 P10 監聽財報日曆）。
-    """
-    return asyncio.run(
-        _fan_out_us(
-            sync_quarterly_financial_one.name,
-            args_builder=lambda sym, mkt: [sym, mkt],
-            kwargs_builder=lambda _s, _m: {},
-        )
-    )
+
+async def _async_financial_us(force: bool) -> dict[str, Any]:
+    engine, sm = _new_engine_sm()
+    try:
+        async with sm() as session:
+            symbols = await active_us_symbols(session)
+            service = DataPipelineService(sources_by_kind={}, session=session)
+            return await service.sync_financial_us(symbols, force=force)
+    finally:
+        await engine.dispose()
 
 
 async def _fan_out_tw(
@@ -428,21 +436,6 @@ async def _fan_out_tw(
         task_name=task_name,
         args_builder=lambda sym, _mkt: args_builder(sym),
         kwargs_builder=lambda sym, _mkt: kwargs_builder(sym),
-    )
-
-
-async def _fan_out_us(
-    task_name: str,
-    *,
-    args_builder,
-    kwargs_builder,
-) -> dict[str, Any]:
-    return await _fan_out_generic(
-        markets=["NASDAQ", "NYSE", "AMEX"],
-        batch_size=US_FIN_BATCH,
-        task_name=task_name,
-        args_builder=args_builder,
-        kwargs_builder=kwargs_builder,
     )
 
 

@@ -75,7 +75,45 @@ _SPECS: tuple[FreshnessSpec, ...] = (
         75,
         110,
     ),
-    FreshnessSpec("news", "新聞", "SELECT max(published_at)::date FROM news_metadata", 2, 5),
+    # 新聞依市場分開量測：合併取最新會讓其中一邊停更而看不出來
+    FreshnessSpec(
+        "news",
+        "台股新聞",
+        "SELECT max(published_at)::date FROM news_metadata WHERE market = 'TWSE'",
+        2,
+        5,
+    ),
+    FreshnessSpec(
+        "us_news",
+        "美股新聞",
+        "SELECT max(published_at)::date FROM news_metadata WHERE market = 'NASDAQ'",
+        2,
+        5,
+    ),
+    FreshnessSpec(
+        "us_stock_prices",
+        "美股日K",
+        "SELECT max(p.date) FROM stock_prices p JOIN stock_list l USING (symbol) "
+        "WHERE l.market IN ('NASDAQ','NYSE','AMEX') AND p.date > current_date - 60",
+        5,
+        9,
+    ),
+    # 追蹤的美股各公司會計年度不同，全年都有申報；最長空窗在兩個財報季之間約 5 週
+    FreshnessSpec(
+        "us_financials",
+        "美股財報",
+        "SELECT max(announced_at) FROM financial_statements WHERE source = 'sec_edgar'",
+        45,
+        75,
+    ),
+    FreshnessSpec(
+        "adjusted_close",
+        "台股還原價",
+        "SELECT max(date) FROM stock_prices WHERE symbol ~ '^[0-9]' "
+        "AND adjusted_close IS NOT NULL AND date > current_date - 60",
+        4,
+        8,
+    ),
     FreshnessSpec(
         "announcements", "重大公告", "SELECT max(published_at)::date FROM announcements", 6, 12
     ),

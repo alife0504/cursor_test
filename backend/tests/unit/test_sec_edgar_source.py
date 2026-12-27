@@ -51,12 +51,12 @@ def _make_response(*, status: int = 200, json_data: Any = None) -> httpx.Respons
     return httpx.Response(status_code=status, request=req, json=json_data)
 
 
-def test_user_agent_includes_admin_email(sec_source: SECEdgarSource) -> None:
-    """SEC EDGAR 強制 User-Agent；應含 ADMIN_EMAIL（PLAN P6 第 7 段陷阱）。"""
+def test_user_agent_present_without_personal_data(sec_source: SECEdgarSource) -> None:
+    """SEC 強制 User-Agent，但不可把管理員信箱送到外部。"""
     ua = sec_source._headers["User-Agent"]
-    assert "TradingAgents-TW" in ua
-    assert settings.ADMIN_EMAIL in ua
-    assert str(settings.APP_VERSION) in ua
+    assert ua
+    assert "@" not in ua
+    assert settings.ADMIN_EMAIL not in ua
 
 
 def test_filing_forms_covers_10k_10q_8k() -> None:

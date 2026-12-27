@@ -13,6 +13,7 @@ from app.data_sources.base import BaseDataSource, DataKind, MarketRegion
 from app.data_sources.us.alpha_vantage_source import AlphaVantageSource
 from app.data_sources.us.finnhub_source import FinnhubSource
 from app.data_sources.us.sec_edgar_source import SECEdgarSource
+from app.data_sources.us.yahoo_rss_source import YahooRSSSource
 from app.data_sources.us.yfinance_source import YFinanceSource
 
 
@@ -23,6 +24,7 @@ def get_us_sources(settings: Settings) -> dict[DataKind, list[BaseDataSource]]:
         AlphaVantageSource(settings),
         FinnhubSource(settings),
         SECEdgarSource(settings),
+        YahooRSSSource(settings),
     ]
     grouped: dict[DataKind, list[BaseDataSource]] = {}
     for src in sources:
@@ -41,5 +43,6 @@ __all__ = [
     "FinnhubSource",
     "SECEdgarSource",
     "YFinanceSource",
+    "YahooRSSSource",
     "get_us_sources",
 ]

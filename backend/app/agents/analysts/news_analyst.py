@@ -63,7 +63,7 @@ class NewsAnalyst(BaseAnalyst):
 
         # 總經/大盤新聞（symbol=NULL 的市場層級新聞）— 原版 get_global_news 等價功能。
         # 失敗不擋（總經是加分脈絡，不是必要條件）。
-        market_kind = "US" if region == "US" else "TWSE"
+        market_kind = "NASDAQ" if region == "US" else "TWSE"
         try:
             macro_news = await self.tools.get_market_news(
                 days_back=7, max_items=15, market=market_kind
