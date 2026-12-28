@@ -6,7 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -137,10 +137,43 @@ async def test_mismatch_is_refetched_then_reported() -> None:
 
     report = {"verified": [], "waiting": [], "resync": {}}
     half = {"prices": ok | {"missing": ["x"] * 500}}
-    await U._settle(client, DAY, half, now, lambda *a: sent.append(a), report, errors)
+    same_day = datetime(2026, 12, 22, 23, 0, tzinfo=TAIPEI)
+    await U._settle(client, DAY, half, same_day, lambda *a: sent.append(a), report, errors)
     assert report["waiting"] == [str(DAY)]
+    client.incr = AsyncMock(return_value=1)  # 拖了好幾天仍缺 → 不再等，主動重抓
+    await U._settle(client, DAY, half, now, lambda *a: sent.append(a), report, errors)
+    assert len(sent) == 4 and report["waiting"] == [str(DAY)]
     await U._settle(client, DAY, {"prices": ok}, now, lambda *a: sent.append(a), report, errors)
     assert report["verified"] == [str(DAY)]
+
+
+@pytest.mark.asyncio
+async def test_official_site_hiccup_is_silent_until_it_persists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fails = iter(range(1, 10))
+    client = SimpleNamespace(
+        hkeys=AsyncMock(return_value=[]),
+        incr=AsyncMock(side_effect=lambda _k: next(fails)),
+        set=AsyncMock(return_value=True),
+        aclose=AsyncMock(),
+    )
+    monkeypatch.setattr(U.redis_async.Redis, "from_url", lambda *a, **k: client)
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=SimpleNamespace(scalars=lambda: [DAY]))
+    session.commit = AsyncMock()
+    maker = MagicMock()
+    maker.return_value.__aenter__ = AsyncMock(return_value=session)
+    maker.return_value.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(U, "async_sessionmaker", lambda *a, **k: maker)
+    monkeypatch.setattr(U, "make_worker_engine", lambda *a, **k: MagicMock(dispose=AsyncMock()))
+    check = AsyncMock(side_effect=ValueError("官方回應 428"))
+    now = datetime(2026, 12, 28, 23, 0, tzinfo=TAIPEI)
+    for _ in range(U.MAX_FETCH_FAILS - 1):
+        report = await U._run_verify(now, check)
+        assert "428" in report["fetch_failed"] and report["verified"] == []
+    with pytest.raises(RuntimeError, match="連續 6 次"):
+        await U._run_verify(now, check)
 
 
 def test_dispatched_tasks_exist() -> None:

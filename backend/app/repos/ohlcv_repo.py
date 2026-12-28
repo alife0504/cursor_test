@@ -43,6 +43,16 @@ _CARRY_FORWARD = text(
 ).bindparams(bindparam("symbols", type_=ARRAY(String)), bindparam("dates", type_=ARRAY(Date)))
 
 
+#: 首次成交前沒有前值可沿用，也就沒有價格可言 → 不留 0 元列
+_DROP_UNPRICED = text(
+    """
+    DELETE FROM stock_prices p
+     USING unnest(:symbols, :dates) AS k(symbol, date)
+     WHERE p.symbol = k.symbol AND p.date = k.date AND p.close <= 0
+    """
+).bindparams(bindparam("symbols", type_=ARRAY(String)), bindparam("dates", type_=ARRAY(Date)))
+
+
 class OHLCVRepository(BaseRepository):
     async def get_range(self, symbol: str, market: str, start: date, end: date) -> list[StockPrice]:
         # market 不在 stock_prices PK，但 stock_list FK 已連動 → 用 symbol 即可
@@ -133,6 +143,9 @@ class OHLCVRepository(BaseRepository):
                 "turnover": _ensure_decimal(r.get("turnover")),
                 "source": r.get("source") or source,
             }
+            if entry["open"] <= 0 < entry["close"]:
+                # 興櫃首日為議價交易、沒有開盤價，來源給 0 → 以收盤價呈現，避免 K 棒從 0 畫起
+                entry["open"] = entry["close"]
             clean.append(entry)
         if not clean:
             return 0
@@ -157,13 +170,12 @@ class OHLCVRepository(BaseRepository):
         await self.session.execute(stmt)
         no_trade = [r for r in clean if r["close"] <= 0]
         if no_trade:
-            await self.session.execute(
-                _CARRY_FORWARD,
-                {
-                    "symbols": [r["symbol"] for r in no_trade],
-                    "dates": [r["date"] for r in no_trade],
-                },
-            )
+            keys = {
+                "symbols": [r["symbol"] for r in no_trade],
+                "dates": [r["date"] for r in no_trade],
+            }
+            await self.session.execute(_CARRY_FORWARD, keys)
+            await self.session.execute(_DROP_UNPRICED, keys)
         if commit:
             await self.session.commit()
         return len(clean)

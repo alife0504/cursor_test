@@ -224,6 +224,9 @@ REQUEST_GAP_SECONDS = 4
 #: 缺檔超過此比例屬「還沒抓齊」，由 self_heal 回補後再核對
 NOT_READY_RATIO = 0.02
 VERIFIED_KEY = "official:verified"
+#: 官方網站連續幾次（每小時一次）連不上才通報；偶發的 428/逾時下一輪自然恢復
+MAX_FETCH_FAILS = 6
+FETCH_FAIL_KEY = "official:fetch_fails"
 
 RESYNC = {
     "prices": "sync_ohlcv.sync_ohlcv_bulk_tw",
@@ -317,9 +320,13 @@ async def _run_verify(
                 try:
                     result = await check(session, day)
                 except Exception as exc:
-                    # 官方網站異常不可影響資料；留待下次，持續失敗由 errors 通報
-                    errors.append(f"{day} 無法核對：{exc}")
+                    # 官方網站異常不可影響資料；停手留待下一輪，持續失敗才通報
+                    fails = await client.incr(FETCH_FAIL_KEY)
+                    report["fetch_failed"] = f"{day} {exc}"
+                    if fails >= MAX_FETCH_FAILS:
+                        errors.append(f"連續 {fails} 次無法核對：{day} {exc}")
                     break
+                await client.delete(FETCH_FAIL_KEY)
                 await _settle(client, day, result, now, send, report, errors)
     finally:
         await client.aclose()
@@ -349,7 +356,8 @@ async def _settle(
     errors: list[str],
 ) -> None:
     """依單日結果：確認、等待回補、或重抓。"""
-    if any(
+    # 隔天仍缺就不再等，直接重抓
+    if (now.date() - day).days <= 1 and any(
         len(r["missing"]) > NOT_READY_RATIO * (r["matched"] + len(r["missing"]) or 1)
         for r in result.values()
     ):

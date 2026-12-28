@@ -209,9 +209,22 @@ async def test_ohlcv_no_trade_day_is_carried_forward_not_zero() -> None:
             {"symbol": "1413", "date": date(2026, 12, 22), **zero},
         ]
     )
-    stmt, params = session.execute.await_args_list[-1].args
-    assert "p.close <= 0" in str(stmt)
-    assert params == {"symbols": ["1413"], "dates": [date(2026, 12, 22)]}
+    carry, drop = (c.args for c in session.execute.await_args_list[-2:])
+    assert str(carry[0]).split()[0] == "UPDATE" and str(drop[0]).split()[0] == "DELETE"
+    for stmt, params in (carry, drop):  # 兩句都只碰仍為 0 元的當批無成交列
+        assert "p.close <= 0" in str(stmt)
+        assert params == {"symbols": ["1413"], "dates": [date(2026, 12, 22)]}
+
+
+@pytest.mark.asyncio
+async def test_ohlcv_missing_open_uses_close() -> None:
+    session = _make_mock_session()
+    row = {"open": 0, "high": 540, "low": 205, "close": 536, "volume": 9}
+    await OHLCVRepository(session).upsert_many(
+        [{"symbol": "7750", "date": date(2024, 6, 18), **row}]
+    )
+    params = session.execute.await_args_list[0].args[0].compile().params
+    assert params["open_m0"] == params["close_m0"] == 536
 
 
 @pytest.mark.asyncio
