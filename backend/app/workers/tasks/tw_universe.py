@@ -11,7 +11,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 import redis.asyncio as redis_async
@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.core.database import make_worker_engine
+from app.core.errors import AppError
 from app.core.http_client import get_async_client, request_with_retry
 from app.core.redis_client import RedisDB
 from app.services.tw_official_check import SQL, TABLES, compare, parse
@@ -142,7 +143,7 @@ def _send_history(added: dict[str, str], send: Send = _send) -> None:
     """新標的的歷史日K、季報、公司資料；法人/融資券/還原價由各自的全市場任務補。"""
     for i, (symbol, market) in enumerate(added.items()):
         wait = i * 6
-        send("sync_ohlcv.sync_ohlcv_one", [symbol, market, HISTORY_DAYS], {}, wait)
+        send("tw_universe.backfill_new_symbol", [symbol, market], {}, wait)
         send("financial.sync_quarterly_financial_one", [symbol, market], {}, wait)
         send("financial.sync_company_info_one", [symbol], {}, wait)
     if added:
@@ -174,6 +175,41 @@ async def _run_stock_list() -> dict[str, Any]:
     _send_history(result["added"])
     logger.info("stock_list.done %s", result)
     return result
+
+
+@celery_app.task(
+    name="app.workers.tasks.tw_universe.backfill_new_symbol",
+    autoretry_for=(AppError,),
+    retry_backoff=30,
+    max_retries=3,
+    soft_time_limit=240,
+    time_limit=300,
+)
+def backfill_new_symbol(symbol: str, market: str) -> dict[str, Any]:
+    """新標的的完整日K 歷史（FinMind 1 次請求）。
+
+    不走一般的多來源合併：上市前本來就沒有資料，會被當成「未涵蓋」而退到官方站逐日抓 5 年
+    （實測單檔 10 分鐘，並擋住整個佇列）。
+    """
+    return asyncio.run(_backfill(symbol, market))
+
+
+async def _backfill(symbol: str, market: str) -> dict[str, Any]:
+    from app.data_sources.tw.finmind_source import FinMindSource
+    from app.repos.ohlcv_repo import OHLCVRepository
+
+    end = datetime.now(UTC).date()
+    df = await FinMindSource(settings).fetch_ohlcv(symbol, end - timedelta(days=HISTORY_DAYS), end)
+    rows = [r | {"symbol": symbol} for r in df.to_dict(orient="records")]
+    engine = make_worker_engine(settings.postgres_dsn_rw, name="tw_backfill")
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            written = await OHLCVRepository(session).upsert_many(
+                rows, source="finmind", commit=True
+            )
+    finally:
+        await engine.dispose()
+    return {"symbol": symbol, "market": market, "written": written}
 
 
 # ─────────── 官方核對 ───────────
