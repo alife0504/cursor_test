@@ -81,19 +81,18 @@ async def test_growth_runs_per_year_without_nullable_param(monkeypatch) -> None:
     assert res["updated_rows"] == 10
 
 
-def _calendar_env(monkeypatch, *, lake, index_days, own_days):
+def _calendar_env(monkeypatch, *, newest, index, lake, own_days):
     from app.data_sources.tw import finmind_local_source as fl
     from app.data_sources.tw import finmind_source as fs
 
-    monkeypatch.setattr(settings, "FINMIND_LOCAL_ENABLED", True)
-    monkeypatch.setattr(settings, "FINMIND_LOCAL_PASSWORD", MagicMock())
     monkeypatch.setattr(fl.FinMindLocalSource, "_query", lake)
-    index = pd.DataFrame({"date": index_days, "close": [1] * len(index_days)})
-    monkeypatch.setattr(fs.FinMindSource, "fetch_ohlcv", AsyncMock(return_value=index))
+    monkeypatch.setattr(fs.FinMindSource, "fetch_ohlcv", index)
     own = MagicMock()
     own.scalars.return_value = own_days
     session = SimpleNamespace(
-        execute=AsyncMock(side_effect=[own, SimpleNamespace(rowcount=1)]), commit=AsyncMock()
+        scalar=AsyncMock(return_value=newest),
+        execute=AsyncMock(side_effect=[own, SimpleNamespace(rowcount=1)]),
+        commit=AsyncMock(),
     )
     engine, sm = _fake_engine_sm(session)
     monkeypatch.setattr(sync_ohlcv, "make_worker_engine", lambda *a, **k: engine)
@@ -101,30 +100,40 @@ def _calendar_env(monkeypatch, *, lake, index_days, own_days):
     return session
 
 
-async def test_calendar_extends_with_own_dates_when_lake_is_stale(monkeypatch) -> None:
-    lake = AsyncMock(return_value=[{"date": date(2026, 11, 20)}])
-    session = _calendar_env(monkeypatch, lake=lake, index_days=[], own_days=[date(2026, 11, 23)])
-    res = await sync_ohlcv._async_sync_trading_calendar()
-    assert session.execute.await_args_list[0].args[1] == {"last": date(2026, 11, 20)}
-    assert session.execute.await_args_list[1].args[1]["dates"] == [
-        date(2026, 11, 20),
-        date(2026, 11, 23),
-    ]
-    assert res == {"trading_days": 2, "inserted": 1}
+def _index(days):
+    return AsyncMock(return_value=pd.DataFrame({"date": days, "close": [1] * len(days)}))
 
 
 async def test_calendar_knows_every_day_of_a_long_shutdown(monkeypatch) -> None:
-    """關機 16 天：湖未追上、日更只抓得到近 7 天，中間的交易日仍須進日曆。"""
+    """關機 16 天：湖未追上、日更只抓得到近 7 天，中間的交易日仍須進日曆，且不碰湖。"""
     missed = [date(2026, 12, d) for d in (8, 9, 10, 11, 14, 15, 16, 17, 18, 21, 22)]
-    lake = AsyncMock(return_value=[{"date": date(2026, 12, 7)}])
-    session = _calendar_env(monkeypatch, lake=lake, index_days=missed, own_days=missed[-4:])
+    lake = AsyncMock()
+    session = _calendar_env(
+        monkeypatch,
+        newest=date(2026, 12, 7),
+        index=_index(missed),
+        lake=lake,
+        own_days=missed[-4:],
+    )
     await sync_ohlcv._async_sync_trading_calendar()
-    assert session.execute.await_args_list[1].args[1]["dates"] == [date(2026, 12, 7), *missed]
+    assert session.execute.await_args_list[1].args[1]["dates"] == missed
+    lake.assert_not_awaited()
 
 
-async def test_calendar_survives_lake_outage(monkeypatch) -> None:
-    lake = AsyncMock(side_effect=OSError("refused"))
-    days = [date.today()]
-    session = _calendar_env(monkeypatch, lake=lake, index_days=days, own_days=[])
+async def test_calendar_falls_back_to_recent_lake_days(monkeypatch) -> None:
+    from app.core.errors import RateLimitError
+
+    lake = AsyncMock(return_value=[{"date": date(2026, 12, 8)}])
+    session = _calendar_env(
+        monkeypatch,
+        newest=date(2026, 12, 7),
+        index=AsyncMock(side_effect=RateLimitError(message_zh="x")),
+        lake=lake,
+        own_days=[date(2026, 12, 9)],
+    )
     await sync_ohlcv._async_sync_trading_calendar()
-    assert session.execute.await_args_list[1].args[1]["dates"] == days
+    assert lake.await_args.args[1] == date(2026, 10, 28)  # 只查近期，不掃整張表
+    assert session.execute.await_args_list[1].args[1]["dates"] == [
+        date(2026, 12, 8),
+        date(2026, 12, 9),
+    ]

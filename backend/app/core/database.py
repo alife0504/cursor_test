@@ -78,6 +78,9 @@ def _create_engine(dsn: str, pool_size: int, *, name: str) -> AsyncEngine:
     return engine
 
 
+WORKER_STATEMENT_TIMEOUT_MS = 180_000
+
+
 def make_worker_engine(dsn: str, *, name: str = "worker") -> AsyncEngine:
     """給 celery 批次任務用的 async engine（每任務新建，避免跨 event loop 衝突）。
 
@@ -100,7 +103,8 @@ def make_worker_engine(dsn: str, *, name: str = "worker") -> AsyncEngine:
     def _set_worker_timeouts(dbapi_conn, _conn_record):  # type: ignore[no-untyped-def]
         try:
             cur = dbapi_conn.cursor()
-            cur.execute(f"SET statement_timeout = '{settings.STATEMENT_TIMEOUT_MS}ms'")
+            # 主機滿載時單句可達平時的 30 倍；30 秒是給互動查詢的，批次另有 celery 時限兜底
+            cur.execute(f"SET statement_timeout = '{WORKER_STATEMENT_TIMEOUT_MS}ms'")
             cur.execute(f"SET lock_timeout = '{settings.LOCK_TIMEOUT_MS}ms'")
             # 覆寫 role 的 60s：批次抓取期間佔交易屬正常，避免慢抓被砍連線
             cur.execute("SET idle_in_transaction_session_timeout = '300s'")

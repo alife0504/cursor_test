@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import settings
 from app.core.database import make_worker_engine
+from app.core.errors import AppError
 from app.data_sources.base import DataKind
 from app.data_sources.tw import get_tw_sources
 from app.data_sources.us import get_us_sources
@@ -321,46 +322,53 @@ async def _async_fan_out_market(
     max_retries=0,
 )
 def sync_trading_calendar_tw() -> dict[str, Any]:
-    """同步台股「實際交易日」到 trading_calendar。
+    """同步台股「實際交易日」到 trading_calendar（颱風/臨時休市自然排除）。
 
-    來源＝finmind-platform bronze.taiwan_stock_price 中「市場性有價格」(>500 檔)的日期，
-    自然排除颱風/臨時休市（那些日子全市場無成交）。供資料缺口偵測與 N 交易日計算。
-
-    關機多日後湖本身也要數小時才追上 → 湖最新日之後另向 FinMind API 取加權指數有成交的日期，
-    否則中間的交易日無人知曉，缺口也就不會被發現。
-
-    上游湖停更時，以我方 stock_prices 的同一判準（>500 檔有成交）補足「湖最新日之後」的日期，
-    避免日曆跟著凍結（2026-11-20 起停更 33 天的實例）。
+    平時只補最新一段：以 FinMind API 的加權指數有成交日為準（1 次輕量請求）。
+    - 不再每次掃描 finmind 湖的整張歷史行情表：忙碌時超過 5 分鐘逾時（2026-12-28 實測），
+      日曆一停，所有「應有資料日」的判斷都跟著失準。
+    - 也不等湖追上進度：關機多日後湖自己要補數小時，期間缺的交易日會無人知曉。
+    API 失敗才問湖（限近期）；另以我方已有的行情（>500 檔有成交）佐證。
+    日曆為空（全新建置）時才由湖載入完整歷史。
     """
     return asyncio.run(_async_sync_trading_calendar())
+
+
+#: 每次重看最近幾天，涵蓋先前漏寫的交易日
+CALENDAR_OVERLAP_DAYS = 40
+
+
+async def _calendar_dates(since: date | None) -> list[date]:
+    """since 之後的實際交易日。"""
+    from app.data_sources.tw.finmind_local_source import FinMindLocalSource
+    from app.data_sources.tw.finmind_source import FinMindSource
+
+    if since is not None:
+        try:
+            index = await FinMindSource(settings).fetch_ohlcv(
+                "TAIEX", since, datetime.now(UTC).date()
+            )
+            days = [
+                r["date"]
+                for r in index.to_dict(orient="records")
+                if r.get("close") and r["date"] > since
+            ]
+            if days:
+                return days
+        except AppError as exc:
+            logger.warning("trading_calendar.api_failed error=%s", exc)
+    rows = await FinMindLocalSource(settings)._query(
+        "SELECT date FROM bronze.taiwan_stock_price WHERE date > $1 "
+        "GROUP BY date HAVING count(*) > 500 ORDER BY date",
+        since or date(1990, 1, 1),
+    )
+    return [r["date"] for r in rows]
 
 
 async def _async_sync_trading_calendar() -> dict[str, Any]:
     from sqlalchemy import Date, bindparam, text
     from sqlalchemy.dialects.postgresql import ARRAY
 
-    from app.data_sources.tw.finmind_local_source import FinMindLocalSource
-    from app.data_sources.tw.finmind_source import FinMindSource
-
-    lake_dates: list[Any] = []
-    if settings.FINMIND_LOCAL_ENABLED and settings.FINMIND_LOCAL_PASSWORD:
-        try:
-            rows = await FinMindLocalSource(settings)._query(
-                "SELECT date FROM bronze.taiwan_stock_price "
-                "GROUP BY date HAVING count(*) > 500 ORDER BY date"
-            )
-            lake_dates = [r["date"] for r in rows]
-        except Exception as exc:  # 湖沒起來時仍要能靠 API 更新
-            logger.warning("trading_calendar.lake_failed error=%s", exc)
-    today = datetime.now(UTC).date()
-    since = lake_dates[-1] if lake_dates else today - timedelta(days=90)
-    index = await FinMindSource(settings).fetch_ohlcv("TAIEX", since, today)
-    index_dates = [
-        r["date"] for r in index.to_dict(orient="records") if r.get("close") and r["date"] > since
-    ]
-
-    engine = make_worker_engine(settings.postgres_dsn_rw, name="sync_calendar")
-    sm = async_sessionmaker(engine, expire_on_commit=False)
     ins = text(
         "INSERT INTO trading_calendar (date, market) "
         "SELECT unnest(:dates), 'TW' ON CONFLICT (date, market) DO NOTHING"
@@ -370,20 +378,23 @@ async def _async_sync_trading_calendar() -> dict[str, Any]:
         "WHERE l.market IN ('TWSE', 'TPEX') AND p.volume > 0 AND p.date > :last "
         "GROUP BY p.date HAVING count(*) > 500 ORDER BY p.date"
     )
+    engine = make_worker_engine(settings.postgres_dsn_rw, name="sync_calendar")
+    sm = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sm() as session:
-            own_dates = list((await session.execute(own, {"last": since})).scalars())
-            dates = sorted({*lake_dates, *index_dates, *own_dates})
-            res = await session.execute(ins, {"dates": dates})
+            newest = await session.scalar(
+                text("SELECT max(date) FROM trading_calendar WHERE market = 'TW'")
+            )
+            await session.commit()  # 外部抓取期間不佔交易
+            since = newest - timedelta(days=CALENDAR_OVERLAP_DAYS) if newest else None
+            dates = set(await _calendar_dates(since))
+            if since is not None:
+                dates |= set((await session.execute(own, {"last": since})).scalars())
+            res = await session.execute(ins, {"dates": sorted(dates)})
             await session.commit()
         inserted = res.rowcount or 0
-        logger.info(
-            "trading_calendar.done trading_days=%d inserted=%d own_dates=%d",
-            len(dates),
-            inserted,
-            len(own_dates),
-        )
-        return {"trading_days": len(dates), "inserted": inserted}
+        logger.info("trading_calendar.done checked=%d inserted=%d", len(dates), inserted)
+        return {"checked": len(dates), "inserted": inserted}
     finally:
         await engine.dispose()
 

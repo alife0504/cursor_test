@@ -30,9 +30,14 @@ x-logging: &default-logging
 # 註：docker compose v2（本專案 autostart 用的）於 `up` 時會套用 deploy.resources.limits。
 
 services:
+  # healthcheck 與 cpu_shares 的取捨（2026-12-28 主機滿載實測）：
+  # 開機後同機各專案會同時追進度，服務啟動可能要數分鐘。寬限太短時 autoheal 會把「還在啟動」
+  # 當成故障而重啟，越重啟越忙。start_period 只影響失敗的判定，就緒後仍會立刻轉 healthy。
+  # cpu_shares 只在 CPU 搶不過時生效（預設 1024），平時不限制任何人。
   timescaledb:
     image: timescale/timescaledb:2.16.1-pg16
     container_name: ta-timescaledb
+    cpu_shares: 4096
     labels:
       autoheal: "true"
     ports:
@@ -52,9 +57,9 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d ${POSTGRES_DB:-tradingagents_tw}"]
       interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
+      timeout: 20s
+      retries: 12
+      start_period: 300s
     restart: unless-stopped
     stop_grace_period: 30s
     logging: *default-logging
@@ -66,6 +71,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: ta-redis
+    cpu_shares: 4096
     labels:
       autoheal: "true"
     ports:
@@ -85,9 +91,9 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep -q PONG"]
       interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
+      timeout: 15s
+      retries: 12
+      start_period: 120s
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
     restart: unless-stopped
@@ -102,6 +108,7 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.9.5
     container_name: ta-qdrant
+    cpu_shares: 2048
     labels:
       autoheal: "true"
     ports:
@@ -119,9 +126,9 @@ services:
       # 等 6333 listening 就算 healthy（service 起來時就 listening）
       test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/6333' 2>/dev/null"]
       interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
+      timeout: 15s
+      retries: 12
+      start_period: 180s
     restart: unless-stopped
     stop_grace_period: 10s
     logging: *default-logging
@@ -136,6 +143,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     container_name: ta-backend
+    cpu_shares: 4096
     labels:
       autoheal: "true"
     image: tradingagents-backend:dev
@@ -169,11 +177,11 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8000/health/live > /dev/null || exit 1"]
       interval: 30s
-      timeout: 10s
-      retries: 3
+      timeout: 30s
+      retries: 6
       # 冷開機時 backend 需等 DB/redis/qdrant 就緒 + 跑啟動探針（退避重試），30s 太短會在應用
       # 尚未 ready 前就被判 unhealthy → 前端依賴失敗、autostart 報 0x1。給 120s 冷啟寬限。
-      start_period: 120s
+      start_period: 900s
     stop_grace_period: 60s
     restart: unless-stopped
     logging: *default-logging
@@ -191,6 +199,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     container_name: ta-celery-worker
+    cpu_shares: 2048
     labels:
       autoheal: "true"
     image: tradingagents-backend:dev
@@ -232,7 +241,7 @@ services:
       interval: 60s
       timeout: 60s
       retries: 5
-      start_period: 180s
+      start_period: 900s
     stop_grace_period: 60s
     restart: unless-stopped
     logging: *default-logging
@@ -249,6 +258,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     container_name: ta-celery-beat
+    cpu_shares: 2048
     labels:
       autoheal: "true"
     image: tradingagents-backend:dev
@@ -289,9 +299,9 @@ services:
         - CMD-SHELL
         - "find /var/lib/celerybeat /app /tmp -maxdepth 1 -name 'celerybeat-schedule*' -mmin -10 2>/dev/null | grep -q . || exit 1"
       interval: 60s
-      timeout: 5s
-      retries: 3
-      start_period: 180s
+      timeout: 30s
+      retries: 5
+      start_period: 900s
     stop_grace_period: 30s
     restart: unless-stopped
     logging: *default-logging
@@ -311,6 +321,7 @@ services:
         # rewrites() 在 build 時烤死後端位址 → 必須 build-time 給內網 service 名
         BACKEND_INTERNAL_URL: http://backend:8000
     container_name: ta-frontend
+    cpu_shares: 2048
     labels:
       autoheal: "true"
     image: tradingagents-frontend:dev
@@ -336,9 +347,9 @@ services:
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/login"]
       interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
+      timeout: 30s
+      retries: 6
+      start_period: 300s
     restart: unless-stopped
     logging: *default-logging
     deploy:
