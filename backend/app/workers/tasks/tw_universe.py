@@ -85,7 +85,7 @@ async def _sync_stock_list(session: AsyncSession, rows: list[dict[str, Any]]) ->
             text(
                 "SELECT l.symbol, l.market, l.name, l.is_active, EXISTS ("
                 " SELECT 1 FROM stock_prices p WHERE p.symbol = l.symbol AND p.date >= ("
-                "  SELECT max(date) FROM stock_prices WHERE symbol = 'TAIEX') - :d) AS trading "
+                "  SELECT max(date) FROM stock_prices WHERE symbol = 'TAIEX') - CAST(:d AS integer)) AS trading "
                 "FROM stock_list l WHERE l.market IN ('TWSE', 'TPEX')"
             ),
             {"d": DELIST_AFTER.days},
