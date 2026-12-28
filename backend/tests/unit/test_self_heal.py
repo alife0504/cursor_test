@@ -213,3 +213,12 @@ async def test_offline_consumes_no_attempts(monkeypatch: pytest.MonkeyPatch) -> 
     sent: list[str] = []
     assert await self_heal.run_self_heal(NOW, lambda t, _k: sent.append(t)) == {"offline": True}
     assert sent == []
+
+
+def test_half_missing_otc_market_is_detected() -> None:
+    """2026-12-28 實例：上櫃少 577 檔（1776/2360 = 75%），舊門檻七成視為正常。"""
+    days = TW_DAYS[:10]
+    counts = dict.fromkeys(days, 2362) | {days[-1]: 1776}
+    assert find_missing(days, counts, _ds("tw_prices").min_ratio) == [days[-1]]
+    normal = dict.fromkeys(days, 2366) | {days[-1]: 2360}
+    assert find_missing(days, normal, _ds("tw_prices").min_ratio) == []

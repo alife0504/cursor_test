@@ -52,7 +52,7 @@ PROBE_HOSTS = ("api.finmindtrade.com", "www.sec.gov")
 _TASKS = "app.workers.tasks"
 #: 補跑範圍：資料同步任務（不含清理、稽核與本任務）
 _DATA_TASKS = tuple(
-    f"{_TASKS}.{m}." for m in ("sync_ohlcv", "adjusted", "financial", "news_ingest")
+    f"{_TASKS}.{m}." for m in ("sync_ohlcv", "adjusted", "financial", "news_ingest", "tw_universe")
 )
 
 
@@ -67,7 +67,8 @@ class DailyDataset:
     #: 資料日之後第幾天的幾點（台北）應已到齊；須晚於正常排程，避免搶跑
     due_days: int
     due_time: time
-    min_ratio: float = 0.7
+    #: 筆數每日極穩定（2026 年第四季日K 2360~2366）；七成門檻會漏掉「少了半個上櫃」
+    min_ratio: float = 0.98
     #: 回補天數的參數名
     arg: str = "days_back"
 
@@ -109,6 +110,8 @@ DATASETS: tuple[DailyDataset, ...] = (
         "tw",
         0,
         time(19, 0),
+        # 只含當日有法人進出者，本來就有數個百分點波動
+        0.93,
     ),
     DailyDataset(
         "tw_margin",

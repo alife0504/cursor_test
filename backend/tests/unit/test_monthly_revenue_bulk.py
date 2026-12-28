@@ -6,6 +6,7 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import pandas as pd
 import pytest
 
 from app.core.config import settings
@@ -80,22 +81,29 @@ async def test_growth_runs_per_year_without_nullable_param(monkeypatch) -> None:
     assert res["updated_rows"] == 10
 
 
-async def test_calendar_extends_with_own_dates_when_lake_is_stale(monkeypatch) -> None:
+def _calendar_env(monkeypatch, *, lake, index_days, own_days):
     from app.data_sources.tw import finmind_local_source as fl
+    from app.data_sources.tw import finmind_source as fs
 
     monkeypatch.setattr(settings, "FINMIND_LOCAL_ENABLED", True)
     monkeypatch.setattr(settings, "FINMIND_LOCAL_PASSWORD", MagicMock())
-    monkeypatch.setattr(
-        fl.FinMindLocalSource, "_query", AsyncMock(return_value=[{"date": date(2026, 11, 20)}])
-    )
+    monkeypatch.setattr(fl.FinMindLocalSource, "_query", lake)
+    index = pd.DataFrame({"date": index_days, "close": [1] * len(index_days)})
+    monkeypatch.setattr(fs.FinMindSource, "fetch_ohlcv", AsyncMock(return_value=index))
     own = MagicMock()
-    own.scalars.return_value = [date(2026, 11, 23)]
+    own.scalars.return_value = own_days
     session = SimpleNamespace(
         execute=AsyncMock(side_effect=[own, SimpleNamespace(rowcount=1)]), commit=AsyncMock()
     )
     engine, sm = _fake_engine_sm(session)
     monkeypatch.setattr(sync_ohlcv, "make_worker_engine", lambda *a, **k: engine)
     monkeypatch.setattr(sync_ohlcv, "async_sessionmaker", lambda *a, **k: sm)
+    return session
+
+
+async def test_calendar_extends_with_own_dates_when_lake_is_stale(monkeypatch) -> None:
+    lake = AsyncMock(return_value=[{"date": date(2026, 11, 20)}])
+    session = _calendar_env(monkeypatch, lake=lake, index_days=[], own_days=[date(2026, 11, 23)])
     res = await sync_ohlcv._async_sync_trading_calendar()
     assert session.execute.await_args_list[0].args[1] == {"last": date(2026, 11, 20)}
     assert session.execute.await_args_list[1].args[1]["dates"] == [
@@ -103,3 +111,20 @@ async def test_calendar_extends_with_own_dates_when_lake_is_stale(monkeypatch) -
         date(2026, 11, 23),
     ]
     assert res == {"trading_days": 2, "inserted": 1}
+
+
+async def test_calendar_knows_every_day_of_a_long_shutdown(monkeypatch) -> None:
+    """關機 16 天：湖未追上、日更只抓得到近 7 天，中間的交易日仍須進日曆。"""
+    missed = [date(2026, 12, d) for d in (8, 9, 10, 11, 14, 15, 16, 17, 18, 21, 22)]
+    lake = AsyncMock(return_value=[{"date": date(2026, 12, 7)}])
+    session = _calendar_env(monkeypatch, lake=lake, index_days=missed, own_days=missed[-4:])
+    await sync_ohlcv._async_sync_trading_calendar()
+    assert session.execute.await_args_list[1].args[1]["dates"] == [date(2026, 12, 7), *missed]
+
+
+async def test_calendar_survives_lake_outage(monkeypatch) -> None:
+    lake = AsyncMock(side_effect=OSError("refused"))
+    days = [date.today()]
+    session = _calendar_env(monkeypatch, lake=lake, index_days=days, own_days=[])
+    await sync_ohlcv._async_sync_trading_calendar()
+    assert session.execute.await_args_list[1].args[1]["dates"] == days

@@ -15,7 +15,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import Date, String, and_, bindparam, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.logging_config import get_logger
@@ -23,6 +24,23 @@ from app.models.price import StockPrice
 from app.repos.base import BaseRepository
 
 logger = get_logger(__name__)
+
+
+# 當日整股無成交時上游回 0 元。0 會被指標與報酬當成暴跌 → 沿用前一個成交收盤價
+# （與 adjusted_close 的官方慣例一致）；沒有更早成交價者維持原值。
+_CARRY_FORWARD = text(
+    """
+    UPDATE stock_prices p
+       SET open = prev.close, high = prev.close, low = prev.close, close = prev.close
+      FROM unnest(:symbols, :dates) AS k(symbol, date)
+     CROSS JOIN LATERAL (
+        SELECT q.close FROM stock_prices q
+         WHERE q.symbol = k.symbol AND q.date < k.date AND q.close > 0
+         ORDER BY q.date DESC LIMIT 1
+     ) AS prev
+     WHERE p.symbol = k.symbol AND p.date = k.date AND p.close <= 0
+    """
+).bindparams(bindparam("symbols", type_=ARRAY(String)), bindparam("dates", type_=ARRAY(Date)))
 
 
 class OHLCVRepository(BaseRepository):
@@ -137,6 +155,15 @@ class OHLCVRepository(BaseRepository):
             },
         )
         await self.session.execute(stmt)
+        no_trade = [r for r in clean if r["close"] <= 0]
+        if no_trade:
+            await self.session.execute(
+                _CARRY_FORWARD,
+                {
+                    "symbols": [r["symbol"] for r in no_trade],
+                    "dates": [r["date"] for r in no_trade],
+                },
+            )
         if commit:
             await self.session.commit()
         return len(clean)

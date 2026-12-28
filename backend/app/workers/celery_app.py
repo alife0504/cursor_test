@@ -72,6 +72,8 @@ celery_app: Celery = Celery(
         "app.workers.tasks.intraday",
         # 資料自動補洞（每小時）
         "app.workers.tasks.self_heal",
+        # 台股名單與官方核對
+        "app.workers.tasks.tw_universe",
     ],
 )
 
@@ -223,6 +225,17 @@ celery_app.conf.beat_schedule = {
     "us-quarterly-financial-daily": {
         "task": "app.workers.tasks.financial.sync_quarterly_financial_us",
         "schedule": crontab(hour=12, minute=30, day_of_week="tue-sat"),
+    },
+    # 台股名單（新上市/轉板/下市）：收盤前更新，當日行情即涵蓋新標的
+    "tw-stock-list-daily": {
+        "task": "app.workers.tasks.tw_universe.sync_stock_list_tw",
+        "schedule": crontab(hour=8, minute=20),
+    },
+    # 官方核對：以證交所/櫃買中心盤後表逐檔確認；已確認的日子不重複查
+    "tw-official-verify-hourly": {
+        "task": "app.workers.tasks.tw_universe.verify_tw_official",
+        "schedule": crontab(minute=35),
+        "options": {"expires": 3000},
     },
     # 自動補洞：逐日檢查各資料集，停機/上游延遲造成的缺漏自動回補（見 self_heal.py）。
     # 每 10 分鐘：關機多日後先補日曆、下一輪就能接著補行情；沒有缺漏時約 1 秒結束。

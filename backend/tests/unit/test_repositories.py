@@ -199,6 +199,22 @@ async def test_ohlcv_repo_upsert_many_skips_invalid_rows() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ohlcv_no_trade_day_is_carried_forward_not_zero() -> None:
+    session = _make_mock_session()
+    zero = {"open": 0, "high": 0, "low": 0, "close": 0, "volume": 5}
+    real = {"open": 9, "high": 9, "low": 9, "close": 9, "volume": 1000}
+    await OHLCVRepository(session).upsert_many(
+        [
+            {"symbol": "1413", "date": date(2026, 12, 21), **real},
+            {"symbol": "1413", "date": date(2026, 12, 22), **zero},
+        ]
+    )
+    stmt, params = session.execute.await_args_list[-1].args
+    assert "p.close <= 0" in str(stmt)
+    assert params == {"symbols": ["1413"], "dates": [date(2026, 12, 22)]}
+
+
+@pytest.mark.asyncio
 async def test_ohlcv_repo_upsert_many_empty_returns_zero() -> None:
     session = _make_mock_session()
     repo = OHLCVRepository(session)

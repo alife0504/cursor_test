@@ -9,7 +9,8 @@
 #   Docker Desktop 沒在跑        → 啟動它
 #   容器缺席或停止（60 秒後複查） → compose up（不重建、不改動執行中的容器）
 #   容器在跑但網頁無回應（3 次）  → 只重啟該容器
-#   引擎程序在、但無回應          → 只記錄：重啟引擎會中斷同機其他專案，不自動執行
+#   引擎無回應持續 15 分鐘        → 重啟 Docker Desktop（會短暫中斷同機其他專案；2 小時內最多一次，
+#                                   使用者 2026-12-28 同意）
 #
 # 維護時暫停：New-Item logs\watchdog.pause（60 分鐘後自動失效）
 # 手動檢查一次：powershell -File scripts\watchdog-stack.ps1
@@ -112,13 +113,30 @@ try {
         if (-not (Get-Process $dockerProcess -ErrorAction SilentlyContinue)) {
             Write-Log "Docker Desktop 未執行 → 啟動"
             Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
-        } elseif ($n -ge 3) {
-            Write-Log "嚴重：Docker 引擎無回應（連續 $n 次）。需人工重啟 Docker Desktop。$($info.Err.Trim())"
+        } else {
+            if (-not $state["engineSince"]) { $state["engineSince"] = (Get-Date).ToString("s") }
+            $since = [datetime]$state["engineSince"]
+            $lastRestart = if ($state["engineRestart"]) { [datetime]$state["engineRestart"] } else { [datetime]::MinValue }
+            if ($n -ge 3 -and $since -lt (Get-Date).AddMinutes(-15) -and $lastRestart -lt (Get-Date).AddHours(-2)) {
+                Write-Log "Docker 引擎自 $since 起無回應 → 重啟 Docker Desktop"
+                $state["engineRestart"] = (Get-Date).ToString("s")
+                Save-State
+                $rs = Invoke-Docker "desktop restart --timeout 300" 330
+                Write-Log "docker desktop restart → exit=$($rs.Code) $($rs.Err.Trim())"
+                if ($rs.Code -ne 0) {
+                    # 官方指令也卡住時，結束 Docker Desktop 程序再啟動
+                    Get-Process $dockerProcess -ErrorAction SilentlyContinue | Stop-Process -Force -Confirm:$false
+                    Start-Sleep -Seconds 15
+                    Start-Process "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe"
+                    Write-Log "已改以重新啟動程序方式恢復"
+                }
+            }
         }
         Save-State
         exit 1
     }
     Clear-Fail "engine"
+    $state["engineSince"] = ""
 
     # ── 2. 容器 ──
     $missing = @(Get-Missing)

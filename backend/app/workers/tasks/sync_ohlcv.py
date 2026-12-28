@@ -299,6 +299,9 @@ def sync_trading_calendar_tw() -> dict[str, Any]:
     來源＝finmind-platform bronze.taiwan_stock_price 中「市場性有價格」(>500 檔)的日期，
     自然排除颱風/臨時休市（那些日子全市場無成交）。供資料缺口偵測與 N 交易日計算。
 
+    關機多日後湖本身也要數小時才追上 → 湖最新日之後另向 FinMind API 取加權指數有成交的日期，
+    否則中間的交易日無人知曉，缺口也就不會被發現。
+
     上游湖停更時，以我方 stock_prices 的同一判準（>500 檔有成交）補足「湖最新日之後」的日期，
     避免日曆跟著凍結（2026-11-20 起停更 33 天的實例）。
     """
@@ -306,23 +309,28 @@ def sync_trading_calendar_tw() -> dict[str, Any]:
 
 
 async def _async_sync_trading_calendar() -> dict[str, Any]:
-    if not settings.FINMIND_LOCAL_ENABLED or not settings.FINMIND_LOCAL_PASSWORD:
-        logger.warning("trading_calendar.skip finmind_local 未啟用")
-        return {"skipped": "finmind_local_disabled"}
-
     from sqlalchemy import Date, bindparam, text
     from sqlalchemy.dialects.postgresql import ARRAY
 
     from app.data_sources.tw.finmind_local_source import FinMindLocalSource
+    from app.data_sources.tw.finmind_source import FinMindSource
 
-    fm = FinMindLocalSource(settings)
-    rows = await fm._query(
-        "SELECT date FROM bronze.taiwan_stock_price "
-        "GROUP BY date HAVING count(*) > 500 ORDER BY date"
-    )
-    lake_dates = [r["date"] for r in rows]
-    if not lake_dates:
-        return {"skipped": "no_trading_days"}
+    lake_dates: list[Any] = []
+    if settings.FINMIND_LOCAL_ENABLED and settings.FINMIND_LOCAL_PASSWORD:
+        try:
+            rows = await FinMindLocalSource(settings)._query(
+                "SELECT date FROM bronze.taiwan_stock_price "
+                "GROUP BY date HAVING count(*) > 500 ORDER BY date"
+            )
+            lake_dates = [r["date"] for r in rows]
+        except Exception as exc:  # 湖沒起來時仍要能靠 API 更新
+            logger.warning("trading_calendar.lake_failed error=%s", exc)
+    today = datetime.now(UTC).date()
+    since = lake_dates[-1] if lake_dates else today - timedelta(days=90)
+    index = await FinMindSource(settings).fetch_ohlcv("TAIEX", since, today)
+    index_dates = [
+        r["date"] for r in index.to_dict(orient="records") if r.get("close") and r["date"] > since
+    ]
 
     engine = make_worker_engine(settings.postgres_dsn_rw, name="sync_calendar")
     sm = async_sessionmaker(engine, expire_on_commit=False)
@@ -337,8 +345,8 @@ async def _async_sync_trading_calendar() -> dict[str, Any]:
     )
     try:
         async with sm() as session:
-            own_dates = list((await session.execute(own, {"last": lake_dates[-1]})).scalars())
-            dates = lake_dates + own_dates
+            own_dates = list((await session.execute(own, {"last": since})).scalars())
+            dates = sorted({*lake_dates, *index_dates, *own_dates})
             res = await session.execute(ins, {"dates": dates})
             await session.commit()
         inserted = res.rowcount or 0
