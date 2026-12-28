@@ -97,14 +97,17 @@ docker compose -f "$COMPOSE_FILE" exec -T timescaledb \
 # 還原前先建 extension（TimescaleDB / pgcrypto）
 docker compose -f "$COMPOSE_FILE" exec -T timescaledb \
     psql -U postgres -d "${POSTGRES_DB}" -c \
-    "CREATE EXTENSION IF NOT EXISTS timescaledb; CREATE EXTENSION IF NOT EXISTS pgcrypto;"
+    "CREATE EXTENSION IF NOT EXISTS timescaledb;"
 
-# 用 pg_restore（容忍 extension 已存在 / 部分 owner 錯誤）
+# 不可加 --clean：它會先刪掉 timescaledb extension，之後所有 hypertable 都還原失敗。
+# 也不可加 --no-privileges：ta_service_rw / ta_agent_ro 會失去權限，服務連得上卻讀不到表。
 docker compose -f "$COMPOSE_FILE" exec -T timescaledb \
-    pg_restore -U postgres -d "${POSTGRES_DB}" \
-        --no-owner --no-privileges \
-        --if-exists --clean \
-    < "$DB_DUMP" || echo "    (pg_restore 有 warnings；通常無傷)"
+    psql -U postgres -d "${POSTGRES_DB}" -c "SELECT timescaledb_pre_restore();"
+docker compose -f "$COMPOSE_FILE" exec -T timescaledb \
+    pg_restore -U postgres -d "${POSTGRES_DB}" < "$DB_DUMP" \
+    || { echo "❌ pg_restore 有錯誤，還原不完整" >&2; exit 1; }
+docker compose -f "$COMPOSE_FILE" exec -T timescaledb \
+    psql -U postgres -d "${POSTGRES_DB}" -c "SELECT timescaledb_post_restore();"
 
 # ──────────────────────────────────────────────────────
 # 4. Qdrant 還原（若有）

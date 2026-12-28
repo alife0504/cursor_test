@@ -248,8 +248,8 @@ def sync_institutional_tw() -> dict[str, Any]:
     retry_jitter=True,
     max_retries=3,
     # 逐日查詢；自動補洞最長回補 60 天
-    soft_time_limit=900,
-    time_limit=1000,
+    soft_time_limit=1100,
+    time_limit=1200,
 )
 def sync_institutional_bulk_tw(days_back: int = 10) -> dict[str, Any]:
     """全市場三大法人（FinMind 不帶 data_id → 單日回整個市場）。取代逐檔 fan-out。"""
@@ -301,8 +301,8 @@ def sync_margin_tw() -> dict[str, Any]:
     retry_backoff_max=120,
     retry_jitter=True,
     max_retries=3,
-    soft_time_limit=600,
-    time_limit=900,
+    soft_time_limit=1100,
+    time_limit=1200,
 )
 def sync_margin_bulk_tw(days_back: int = 10) -> dict[str, Any]:
     """全市場融資融券（FinMind 不帶 data_id → 單日回整個市場，逐日查）。

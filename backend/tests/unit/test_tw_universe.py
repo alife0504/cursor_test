@@ -60,20 +60,22 @@ class _Session:
         return None
 
 
-def _row(symbol: str, market: str = "TWSE", active: bool = True) -> Any:
-    return SimpleNamespace(symbol=symbol, market=market, name="x", is_active=active)
+def _row(symbol: str, market: str = "TWSE", trading: bool = False) -> Any:
+    return SimpleNamespace(symbol=symbol, market=market, name="x", is_active=True, trading=trading)
 
 
 @pytest.mark.asyncio
 async def test_stock_list_add_move_delist(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(U, "MIN_LISTED", 1)
     session = _Session([_row("2330"), _row("8908", "TPEX"), _row("5371"), _row("4130")])
+    session.current += [_row("9103", trading=True), _row("2887Z1", trading=True)]
     rows = [
         _info("2330", "twse"),
         _info("8908", "twse"),
         _info("7855", "twse"),
         _info("5371", "tpex", "2026-08-21"),  # 早已下市
         _info("4130", "tpex", "2026-12-24"),  # 剛漏列，暫不處理
+        _info("9103", "twse", "2024-12-04"),  # 存託憑證：總表日期不更新，但仍在交易
     ]
     out = await U._sync_stock_list(session, rows)  # type: ignore[arg-type]
     assert out["added"] == {"7855": "TWSE"}

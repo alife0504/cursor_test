@@ -25,6 +25,10 @@ Write-Host "=== 還原到 $Tag ===" -ForegroundColor Cyan
 git rev-parse --verify "$Tag^{commit}" 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Host "找不到 tag $Tag（git tag 可列出）" -ForegroundColor Red; exit 1 }
 
+# 切到舊版後 scripts/ 會是舊內容 → 先把還原工具留一份
+$restoreDb = Join-Path $env:TEMP "ta-restore-db.ps1"
+Copy-Item (Join-Path $PSScriptRoot "restore-db.ps1") $restoreDb -Force
+
 # 1) 程式碼：先自動保存未提交的大修 WIP，再切到穩定 tag
 if (git status --porcelain) {
     git stash push -u -m "restore-to-stable 前自動保存的大修WIP" | Out-Null
@@ -46,23 +50,12 @@ docker compose --profile frontend up -d 2>&1 | Out-Host
 $ErrorActionPreference = $prevEAP
 Write-Host "[3/4] 已用穩定 image 重新部署" -ForegroundColor Green
 
-# 4) 資料（僅 -RestoreData）：TimescaleDB 正確還原程序（pre/post_restore + --clean）
+# 4) 資料（僅 -RestoreData）：交給 restore-db.ps1（先還原到新庫，成功才切換，舊庫保留）
 if ($RestoreData) {
     $dump = Join-Path $root "backups\tradingagents_tw-$Tag.dump"
     if (-not (Test-Path $dump)) { Write-Host "[4/4] 找不到備份 $dump，略過資料還原" -ForegroundColor Red; exit 1 }
-    Write-Host "[4/4] 還原資料庫（破壞性；將覆蓋現有資料）..." -ForegroundColor Yellow
-    $ans = Read-Host "  確定要覆蓋現有 DB 嗎？輸入 YES 繼續"
-    if ($ans -ne "YES") { Write-Host "  已取消資料還原" -ForegroundColor Yellow; exit 0 }
-    $prevEAP = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    docker compose stop backend celery_worker celery_beat 2>&1 | Out-Host
-    docker cp $dump ta-timescaledb:/tmp/restore.dump
-    docker exec ta-timescaledb sh -c 'PGPASSWORD=$POSTGRES_PASSWORD psql -U postgres -d tradingagents_tw -c "SELECT timescaledb_pre_restore();"'
-    docker exec ta-timescaledb sh -c 'PGPASSWORD=$POSTGRES_PASSWORD pg_restore -U postgres -d tradingagents_tw --clean --if-exists --no-owner /tmp/restore.dump'
-    docker exec ta-timescaledb sh -c 'PGPASSWORD=$POSTGRES_PASSWORD psql -U postgres -d tradingagents_tw -c "SELECT timescaledb_post_restore();"'
-    docker exec ta-timescaledb rm -f /tmp/restore.dump
-    docker compose --profile frontend up -d 2>&1 | Out-Host
-    $ErrorActionPreference = $prevEAP
-    Write-Host "      資料庫已還原" -ForegroundColor Green
+    & $restoreDb -Dump $dump
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 } else {
     Write-Host "[4/4] 資料庫未動（如需還原資料請加 -RestoreData）" -ForegroundColor DarkGray
 }

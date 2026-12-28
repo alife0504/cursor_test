@@ -100,6 +100,7 @@ gpg --decrypt -o /tmp/full.tar.gz docker/backups/full_<前一個可信備份>.ta
 tar xzf /tmp/full.tar.gz -C /tmp/
 
 # 只還原 audit_logs（不動其他表）
+# ⚠ audit_logs 是 hypertable，單表還原未經驗證；建議先用 restore-db.ps1 的做法還原到新庫，再把該表搬回
 docker compose -f docker-compose.prod.yml exec -T timescaledb \
   pg_restore -U postgres -d tradingagents_tw \
     -t audit_logs --clean --no-owner \

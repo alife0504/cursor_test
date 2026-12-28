@@ -90,16 +90,19 @@ echo "    ✓ dump: $(du -h "$DB_DUMP" | cut -f1)"
 # 3. pg_restore 到 test DB
 # ──────────────────────────────────────────────────────
 echo "[3/5] pg_restore..."
+TEST_PSQL="docker compose -f $TEST_COMPOSE exec -T timescaledb_test psql -U postgres -v ON_ERROR_STOP=1"
+$TEST_PSQL -d postgres -c "DROP DATABASE IF EXISTS $TEST_DB WITH (FORCE)" -c "CREATE DATABASE $TEST_DB" > /dev/null
+# dump 內含授權語句，測試庫需先有這些角色
+for role in ta_migration ta_service_rw ta_agent_ro; do
+    $TEST_PSQL -d postgres -c "DO \$\$ BEGIN CREATE ROLE $role; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$" > /dev/null
+done
+$TEST_PSQL -d "$TEST_DB" -c "CREATE EXTENSION IF NOT EXISTS timescaledb" > /dev/null
+$TEST_PSQL -d "$TEST_DB" -c "SELECT timescaledb_pre_restore()" > /dev/null
+# 任何錯誤都算備份不可用；不可加 --clean（會刪掉 timescaledb extension）
 docker compose -f "$TEST_COMPOSE" exec -T timescaledb_test \
-    psql -U postgres -d "$TEST_DB" -c \
-    "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;
-     CREATE EXTENSION IF NOT EXISTS timescaledb;
-     CREATE EXTENSION IF NOT EXISTS pgcrypto;" > /dev/null
-
-docker compose -f "$TEST_COMPOSE" exec -T timescaledb_test \
-    pg_restore -U postgres -d "$TEST_DB" \
-        --no-owner --no-privileges --if-exists --clean \
-    < "$DB_DUMP" 2>&1 | grep -vE "^pg_restore: warning" | tail -20 || true
+    pg_restore -U postgres -d "$TEST_DB" < "$DB_DUMP" \
+    || { echo "❌ 備份無法完整還原" >&2; exit 1; }
+$TEST_PSQL -d "$TEST_DB" -c "SELECT timescaledb_post_restore()" > /dev/null
 
 # ──────────────────────────────────────────────────────
 # 4. 跑 verify_data.py（指向 test DB）

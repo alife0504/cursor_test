@@ -117,7 +117,12 @@ try {
             if (-not $state["engineSince"]) { $state["engineSince"] = (Get-Date).ToString("s") }
             $since = [datetime]$state["engineSince"]
             $lastRestart = if ($state["engineRestart"]) { [datetime]$state["engineRestart"] } else { [datetime]::MinValue }
-            if ($n -ge 3 -and $since -lt (Get-Date).AddMinutes(-15) -and $lastRestart -lt (Get-Date).AddHours(-2)) {
+            # 主機滿載時管理介面會塞住、但容器仍正常服務（2026-12-29 實測）→ 重啟反而造成中斷
+            $serving = @($endpoints.Values | Where-Object { Test-Http $_ }).Count -gt 0
+            if ($serving) {
+                Write-Log "網站仍正常服務，不重啟 Docker"
+                $state["engineSince"] = ""
+            } elseif ($n -ge 3 -and $since -lt (Get-Date).AddMinutes(-15) -and $lastRestart -lt (Get-Date).AddHours(-2)) {
                 Write-Log "Docker 引擎自 $since 起無回應 → 重啟 Docker Desktop"
                 $state["engineRestart"] = (Get-Date).ToString("s")
                 Save-State

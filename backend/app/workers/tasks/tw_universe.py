@@ -83,9 +83,12 @@ async def _sync_stock_list(session: AsyncSession, rows: list[dict[str, Any]]) ->
         r.symbol: r
         for r in await session.execute(
             text(
-                "SELECT symbol, market, name, is_active FROM stock_list "
-                "WHERE market IN ('TWSE', 'TPEX')"
-            )
+                "SELECT l.symbol, l.market, l.name, l.is_active, EXISTS ("
+                " SELECT 1 FROM stock_prices p WHERE p.symbol = l.symbol AND p.date >= ("
+                "  SELECT max(date) FROM stock_prices WHERE symbol = 'TAIEX') - :d) AS trading "
+                "FROM stock_list l WHERE l.market IN ('TWSE', 'TPEX')"
+            ),
+            {"d": DELIST_AFTER.days},
         )
     }
     added = [s for s in listed if s not in current or not current[s].is_active]
@@ -98,6 +101,9 @@ async def _sync_stock_list(session: AsyncSession, rows: list[dict[str, Any]]) ->
         s
         for s, r in current.items()
         if r.is_active
+        # 存託憑證在總表的日期停在 2024-12、特別股代號（2887Z1）不合一般格式，兩者都還在交易
+        # → 近期仍有行情者一律不停用（以最新行情日回推，長期關機後亦成立）
+        and not r.trading
         and s not in listed
         and (s not in listing or listing[s]["last"] < newest - DELIST_AFTER)
     ]

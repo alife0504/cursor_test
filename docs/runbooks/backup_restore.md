@@ -85,6 +85,10 @@ make backup
 
 ## 4. 還原（會清空 DB！）
 
+> **本機（Windows）請用 `./scripts/restore-db.ps1`**：以守護程式每日備份（`D:\tradingagents-backup`）
+> 還原到新庫，零錯誤才切換，原資料庫改名保留。約 10 分鐘。
+
+
 ```bash
 make restore FILE=docker/backups/full_20260518_020000.tar.gz.gpg
 # 或 bash scripts/restore.sh docker/backups/full_20260518_020000.tar.gz.gpg
@@ -95,8 +99,8 @@ make restore FILE=docker/backups/full_20260518_020000.tar.gz.gpg
 2. GPG decrypt（需 private key）
 3. `tar xzf`
 4. `DROP DATABASE tradingagents_tw WITH (FORCE)` → `CREATE DATABASE`
-5. `CREATE EXTENSION timescaledb / pgcrypto`
-6. `pg_restore --no-owner --no-privileges --if-exists --clean`
+5. `CREATE EXTENSION timescaledb`
+6. `timescaledb_pre_restore()` → `pg_restore`（**不可加 `--clean`**，會刪掉 timescaledb extension 導致還原失敗）→ `timescaledb_post_restore()`
 7. 停 qdrant → 清 volume → 解壓還原 → 重啟
 
 成功訊息：
