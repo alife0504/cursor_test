@@ -190,7 +190,7 @@ NOT_READY_RATIO = 0.02
 VERIFIED_KEY = "official:verified"
 
 RESYNC = {
-    "prices": "sync_ohlcv.sync_ohlcv_tw_all",
+    "prices": "sync_ohlcv.sync_ohlcv_bulk_tw",
     "institutional": "financial.sync_institutional_bulk_tw",
     "margin": "financial.sync_margin_bulk_tw",
 }

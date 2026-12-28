@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from celery.utils.log import get_task_logger
@@ -104,12 +105,38 @@ async def _async_sync_one(symbol: str, market: str, days_back: int) -> dict[str,
 
 @celery_app.task(
     name="app.workers.tasks.sync_ohlcv.sync_ohlcv_tw_all",
-    soft_time_limit=120,
-    time_limit=180,
+    soft_time_limit=1100,
+    time_limit=1200,
 )
 def sync_ohlcv_tw_all(days_back: int = 7) -> dict[str, Any]:
-    """fan-out：對所有 active TW 股票排程 sync_ohlcv_one。"""
+    """盤後例行：fan-out 對所有 active TW 股票排程 sync_ohlcv_one。
+
+    關機後的補跑（不在盤後時段）改走全市場 bulk：此時各專案同時追進度，2,400 個任務會塞住佇列。
+    """
+    if datetime.now(ZoneInfo("Asia/Taipei")).hour not in (14, 15):
+        return asyncio.run(_async_bulk_tw(days_back))
     return asyncio.run(_async_fan_out_market(["TWSE", "TPEX"], TW_BATCH_SIZE, days_back))
+
+
+@celery_app.task(
+    name="app.workers.tasks.sync_ohlcv.sync_ohlcv_bulk_tw",
+    soft_time_limit=1100,
+    time_limit=1200,
+    max_retries=0,
+)
+def sync_ohlcv_bulk_tw(days_back: int = 7) -> dict[str, Any]:
+    """全市場日K 回補（每日 1 次請求）。"""
+    return asyncio.run(_async_bulk_tw(days_back))
+
+
+async def _async_bulk_tw(days_back: int) -> dict[str, Any]:
+    engine, sm = _new_async_engine_and_sessionmaker()
+    try:
+        async with sm() as session:
+            service = DataPipelineService(sources_by_kind={}, session=session)
+            return await service.sync_ohlcv_bulk_tw(days_back=days_back)
+    finally:
+        await engine.dispose()
 
 
 @celery_app.task(
@@ -124,8 +151,8 @@ def sync_ohlcv_us_all(days_back: int = 7) -> dict[str, Any]:
 
 @celery_app.task(
     name="app.workers.tasks.sync_ohlcv.detect_and_fill_ohlcv_gaps_tw",
-    soft_time_limit=120,
-    time_limit=180,
+    soft_time_limit=1100,
+    time_limit=1200,
 )
 def detect_and_fill_ohlcv_gaps_tw() -> dict[str, Any]:
     """長停機自癒：偵測 stock_prices 相對 trading_calendar 的缺口，超過日更窗(7天)就動態放大回補。
@@ -165,7 +192,7 @@ async def _async_detect_and_fill_gaps_tw() -> dict[str, Any]:
             gap_days,
             days_back,
         )
-        result = await _async_fan_out_market(["TWSE", "TPEX"], TW_BATCH_SIZE, days_back)
+        result = await _async_bulk_tw(days_back)
         return {"gap_days": gap_days, "action": "backfilled", "days_back": days_back, **result}
     finally:
         await engine.dispose()
@@ -365,6 +392,7 @@ __all__ = [
     "BATCH_COUNTDOWN_STEP",
     "TW_BATCH_SIZE",
     "US_BATCH_SIZE",
+    "sync_ohlcv_bulk_tw",
     "sync_ohlcv_one",
     "sync_ohlcv_tw_all",
     "sync_ohlcv_us_all",

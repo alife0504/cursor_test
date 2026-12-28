@@ -39,3 +39,29 @@ async def test_failed_day_does_not_abort_backfill(monkeypatch: pytest.MonkeyPatc
 async def test_all_days_failed_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ExternalServiceError):
         await _service(monkeypatch, None).sync_news_bulk_tw(days_back=3)
+
+
+@pytest.mark.asyncio
+async def test_bulk_prices_one_request_per_weekday_and_only_listed_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    days: list[date] = []
+
+    async def fetch(_self: Any, day: date) -> list[dict[str, Any]]:
+        days.append(day)
+        if len(days) == 1:
+            raise ExternalServiceError(message_zh="x")
+        return [{"symbol": s, "date": day} for s in ("2330", "030001")]  # 後者為權證
+
+    monkeypatch.setattr(FinMindSource, "fetch_all_ohlcv", fetch)
+    session = MagicMock()
+    session.commit = AsyncMock()
+    service = DataPipelineService(sources_by_kind={}, session=session)
+    service.market_repo = MagicMock()
+    service.market_repo.get_active_symbols = AsyncMock(return_value={"2330"})
+    service.ohlcv_repo = MagicMock()
+    service.ohlcv_repo.upsert_many = AsyncMock(side_effect=lambda rows, **_: len(rows))
+    out = await service.sync_ohlcv_bulk_tw(days_back=16)
+    assert all(d.weekday() < 5 for d in days) and len(days) == len(set(days)) >= 11
+    assert out["failed"] == [days[0].isoformat()]  # 單日失敗不中斷其他日
+    assert set(out["written"].values()) == {1} and len(out["written"]) == len(days) - 1

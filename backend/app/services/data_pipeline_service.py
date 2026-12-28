@@ -492,6 +492,48 @@ class DataPipelineService:
         logger.info("data_pipeline.sync_institutional_bulk.done", fetched=len(rows), written=n)
         return n
 
+    async def sync_ohlcv_bulk_tw(self, *, days_back: int = 7) -> dict[str, Any]:
+        """全市場日K，每個交易日 1 次請求、逐日提交（舊到新）。
+
+        逐檔 fan-out 補一天要 2,400 個任務：主機忙碌時 10 分鐘只完成 139 個，並擋住其他任務
+        （2026-12-28 實測）。關機多日後的回補一律走這裡。
+        """
+        from app.core.config import settings
+        from app.data_sources.tw.finmind_source import FinMindSource
+
+        source = FinMindSource(settings)
+        active = set(await self.market_repo.get_active_symbols("TWSE")) | set(
+            await self.market_repo.get_active_symbols("TPEX")
+        )
+        await self.session.commit()  # 外部抓取期間不佔交易
+        end = datetime.now(UTC).date()
+        written: dict[str, int] = {}
+        failed: list[str] = []
+        attempted = 0
+        for back in range(days_back, -1, -1):
+            day = end - timedelta(days=back)
+            if day.weekday() >= 5:
+                continue
+            attempted += 1
+            try:
+                rows = await source.fetch_all_ohlcv(day)
+            except AppError:
+                failed.append(day.isoformat())
+                continue
+            batch = [r for r in rows if r["symbol"] in active]
+            n = 0
+            for i in range(0, len(batch), 1000):  # PG 單句參數上限
+                n += await self.ohlcv_repo.upsert_many(
+                    batch[i : i + 1000], source="finmind", commit=False
+                )
+            await self.session.commit()
+            if n:
+                written[day.isoformat()] = n
+        logger.info("data_pipeline.sync_ohlcv_bulk_tw.done", written=written, failed=failed)
+        if failed and len(failed) == attempted:
+            raise ExternalServiceError(message_zh="FinMind 全市場日K 每一天都抓取失敗")
+        return {"written": written, "failed": failed}
+
     async def sync_company_info(self, symbol: str) -> int:
         """公司基本資料 — TW only。FinMind 只提供產業別/名稱（無資本額/員工數），填可得者。"""
         self._ensure_tw_only(symbol, "公司基本資料")

@@ -400,6 +400,28 @@ class FinMindSource(BaseDataSource):
         self._check_bulk_failures(failed_days, attempted, "margin")
         return out
 
+    async def fetch_all_ohlcv(self, day: date) -> list[dict[str, Any]]:
+        """單日全市場日K（1 次請求，含權證；由呼叫端以名單過濾）。"""
+        iso = day.isoformat()
+        rows = await self._call(dataset="TaiwanStockPrice", start_date=iso, end_date=iso)
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if str(r.get("date"))[:10] != iso or not r.get("stock_id"):
+                continue
+            out.append(
+                {
+                    "symbol": r["stock_id"],
+                    "date": day,
+                    "open": _to_decimal_or_none(r.get("open")),
+                    "high": _to_decimal_or_none(r.get("max")),
+                    "low": _to_decimal_or_none(r.get("min")),
+                    "close": _to_decimal_or_none(r.get("close")),
+                    "volume": int(r.get("Trading_Volume") or 0),
+                    "turnover": _to_decimal_or_none(r.get("Trading_money")),
+                }
+            )
+        return out
+
     async def fetch_adjusted_close(
         self, *, day: date | None = None, symbol: str | None = None, start: date | None = None
     ) -> list[tuple[str, date, Decimal]]:

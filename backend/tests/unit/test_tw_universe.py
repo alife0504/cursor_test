@@ -130,7 +130,7 @@ async def test_mismatch_is_refetched_then_reported() -> None:
     for _ in range(4):
         report: dict[str, Any] = {"verified": [], "waiting": [], "resync": {}}
         await U._settle(client, DAY, bad, now, lambda *a: sent.append(a), report, errors)
-    assert [a[0] for a in sent] == ["sync_ohlcv.sync_ohlcv_tw_all"] * 3
+    assert [a[0] for a in sent] == ["sync_ohlcv.sync_ohlcv_bulk_tw"] * 3
     assert sent[0][2] == {"days_back": 7}
     assert len(errors) == 1 and "2330" in errors[0]
     client.hset.assert_not_awaited()  # 不符的日子絕不標為已確認

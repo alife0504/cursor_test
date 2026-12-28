@@ -76,7 +76,7 @@ class DailyDataset:
 DATASETS: tuple[DailyDataset, ...] = (
     DailyDataset(
         "tw_prices",
-        f"{_TASKS}.sync_ohlcv.sync_ohlcv_tw_all",
+        f"{_TASKS}.sync_ohlcv.sync_ohlcv_bulk_tw",
         "SELECT date, count(*) FROM stock_prices WHERE date >= :since AND symbol ~ '^[0-9]' "
         "GROUP BY 1",
         "tw",
