@@ -27,6 +27,7 @@ from app.models.stock import StockList
 from app.repos.market_symbols import active_us_symbols
 from app.services.data_pipeline_service import DataPipelineService
 from app.workers.celery_app import celery_app
+from app.workers.quota_retry import run_or_wait
 
 logger = get_task_logger(__name__)
 
@@ -55,7 +56,7 @@ def _new_engine_sm():
 )
 def sync_monthly_revenue_one(symbol: str, year: int | None = None) -> dict[str, Any]:
     """單股月營收（TW only）。"""
-    return asyncio.run(_async_monthly_revenue_one(symbol, year))
+    return run_or_wait(_async_monthly_revenue_one(symbol, year))
 
 
 async def _async_monthly_revenue_one(symbol: str, year: int | None) -> dict[str, Any]:
@@ -140,7 +141,7 @@ async def _async_margin_one(symbol: str, days_back: int) -> dict[str, Any]:
 )
 def sync_company_info_one(symbol: str) -> dict[str, Any]:
     """單股公司基本資料（TW only）。"""
-    return asyncio.run(_async_company_info_one(symbol))
+    return run_or_wait(_async_company_info_one(symbol))
 
 
 async def _async_company_info_one(symbol: str) -> dict[str, Any]:
@@ -172,7 +173,7 @@ def sync_quarterly_financial_one(
     quarter: int | None = None,
 ) -> dict[str, Any]:
     """單股季報（IS/BS/CF）— TW 走 MOPS / US 走 yfinance + Alpha Vantage。"""
-    return asyncio.run(_async_quarterly_one(symbol, market, year, quarter))
+    return run_or_wait(_async_quarterly_one(symbol, market, year, quarter))
 
 
 async def _async_quarterly_one(

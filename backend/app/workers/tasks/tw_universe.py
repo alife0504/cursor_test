@@ -26,6 +26,7 @@ from app.core.http_client import get_async_client, request_with_retry
 from app.core.redis_client import RedisDB
 from app.services.tw_official_check import SQL, TABLES, compare, parse
 from app.workers.celery_app import celery_app
+from app.workers.quota_retry import run_or_wait
 
 logger = get_task_logger(__name__)
 
@@ -199,7 +200,7 @@ def backfill_new_symbol(symbol: str, market: str) -> dict[str, Any]:
     不走一般的多來源合併：上市前本來就沒有資料，會被當成「未涵蓋」而退到官方站逐日抓 5 年
     （實測單檔 10 分鐘，並擋住整個佇列）。
     """
-    return asyncio.run(_backfill(symbol, market))
+    return run_or_wait(_backfill(symbol, market))
 
 
 async def _backfill(symbol: str, market: str) -> dict[str, Any]:
