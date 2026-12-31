@@ -688,9 +688,9 @@ class MarketService:
         path = settings.TWHAWK_DUCKDB_PATH
 
         def _read() -> list[dict[str, Any]]:
-            import duckdb
+            from app.services.twhawk_service import open_twofc
 
-            con = duckdb.connect(path, read_only=True)
+            con = open_twofc(path)
             try:
                 rows = con.execute(
                     "SELECT stock_id, event_date, announced_at, payload "

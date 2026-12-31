@@ -46,8 +46,16 @@ def scheduled_tasks() -> dict[str, crontab]:
     }
 
 
+@lru_cache(maxsize=1)
+def _tracked() -> frozenset[str]:
+    """beat 會派送的全部任務（含盤中累積）。"""
+    from app.workers.celery_app import celery_app
+
+    return frozenset(e["task"] for e in celery_app.conf.beat_schedule.values())
+
+
 def _mark(prefix: str, task: str) -> None:
-    if task not in scheduled_tasks():
+    if task not in _tracked():
         return
     try:
         _client().set(prefix + task, datetime.now(UTC).isoformat())

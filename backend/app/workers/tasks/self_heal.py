@@ -322,6 +322,51 @@ async def _heal_missed_schedules(ledger: _Ledger, send: Send, now: datetime) -> 
     return out
 
 
+#: 主機忙碌、斷線造成的失敗；程式錯誤與「補不齊／核對不符」不在此列，必須留給人看
+TRANSIENT_ERRORS = (
+    "SoftTimeLimitExceeded",
+    "TimeLimitExceeded",
+    "WorkerLostError",
+    "DBAPIError",
+    "InterfaceError",
+    "OperationalError",
+    "TimeoutError",
+    "ConnectionError",
+    "ExternalServiceError",
+    "RateLimitError",
+)
+
+
+async def _close_recovered_failures(session: AsyncSession, ledger: _Ledger) -> int:
+    """暫時性失敗、且同一排程任務之後已成功 → 自動結案，不再掛著觸發警告。"""
+    rows = (
+        await session.execute(
+            text(
+                "SELECT id, task_name, failed_at FROM celery_dead_letters "
+                "WHERE NOT resolved AND exception_type = ANY(:kinds) "
+                "AND COALESCE(args::text, '[]') IN ('[]', 'null')"
+            ),
+            {"kinds": list(TRANSIENT_ERRORS)},
+        )
+    ).all()
+    recovered = []
+    for r in rows:
+        ok = await ledger.r.get(OK_PREFIX + r.task_name)
+        if ok and datetime.fromisoformat(ok) > r.failed_at:
+            recovered.append(r.id)
+    if recovered:
+        await session.execute(
+            text(
+                "UPDATE celery_dead_letters SET resolved = true, resolved_at = now(), "
+                "resolution_notes = '暫時性失敗，之後同一任務已成功（自動結案）' "
+                "WHERE id = ANY(:ids)"
+            ),
+            {"ids": recovered},
+        )
+        await session.commit()
+    return len(recovered)
+
+
 async def _online() -> bool:
     for host in PROBE_HOSTS:
         try:
@@ -353,6 +398,8 @@ async def run_self_heal(now: datetime | None = None, send: Send = _send) -> dict
             report |= await _heal_snapshots(session, ledger, send, now)
             if missed := await _heal_missed_schedules(ledger, send, now):
                 report["missed_schedules"] = missed
+            if closed := await _close_recovered_failures(session, ledger):
+                logger.info("self_heal.closed_recovered count=%d", closed)
     finally:
         await client.aclose()
         await engine.dispose()

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
@@ -38,6 +39,17 @@ _MATERIAL_EVENT_TYPES = (
 )
 
 
+def open_twofc(path: str) -> Any:
+    """唯讀開啟 tw-hawk 資料湖；主檔正被 tw-hawk 寫入而鎖住時，改讀它定期產生的 ro/ 副本。"""
+    import duckdb
+
+    try:
+        return duckdb.connect(path, read_only=True)
+    except duckdb.IOException:
+        live = Path(path)
+        return duckdb.connect(str(live.parent / "ro" / live.name), read_only=True)
+
+
 class TwhawkService:
     """讀 twofc.duckdb 的重大公告與每日情緒（唯讀、graceful）。"""
 
@@ -53,9 +65,7 @@ class TwhawkService:
         types = set(_MATERIAL_EVENT_TYPES)
 
         def _read() -> list[dict[str, Any]]:
-            import duckdb
-
-            con = duckdb.connect(path, read_only=True)
+            con = open_twofc(path)
             try:
                 # 靜態 SQL（PIT：只取已公告）；event_type 過濾在 Python（避免動態組 IN）
                 rows = con.execute(
@@ -121,9 +131,7 @@ class TwhawkService:
         since = (datetime.now(tz=UTC).date() - timedelta(days=days)).isoformat()
 
         def _read() -> list[dict[str, Any]]:
-            import duckdb
-
-            con = duckdb.connect(path, read_only=True)
+            con = open_twofc(path)
             try:
                 rows = con.execute(
                     """

@@ -142,7 +142,11 @@ async def test_mismatch_is_refetched_then_reported() -> None:
     same_day = datetime(2026, 12, 22, 23, 0, tzinfo=TAIPEI)
     await U._settle(client, DAY, half, same_day, lambda *a: sent.append(a), report, errors)
     assert report["waiting"] == [str(DAY)]
-    client.incr = AsyncMock(return_value=1)  # 拖了好幾天仍缺 → 不再等，主動重抓
+    client.incr = AsyncMock(return_value=1)
+    empty = {"prices": {"matched": 0, "mismatched": [], "missing": ["x"] * 900}}
+    await U._settle(client, DAY, empty, now, lambda *a: sent.append(a), report, errors)
+    assert len(sent) == 3 and report["waiting"].pop() == str(DAY)  # 剛開機整天空白 → 交給補洞
+    # 拖了好幾天仍缺一部分 → 不再等，主動重抓
     await U._settle(client, DAY, half, now, lambda *a: sent.append(a), report, errors)
     assert len(sent) == 4 and report["waiting"] == [str(DAY)]
     await U._settle(client, DAY, {"prices": ok}, now, lambda *a: sent.append(a), report, errors)

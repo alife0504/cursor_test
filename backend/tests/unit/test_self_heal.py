@@ -222,3 +222,27 @@ def test_half_missing_otc_market_is_detected() -> None:
     assert find_missing(days, counts, _ds("tw_prices").min_ratio) == [days[-1]]
     normal = dict.fromkeys(days, 2366) | {days[-1]: 2360}
     assert find_missing(days, normal, _ds("tw_prices").min_ratio) == []
+
+
+async def test_only_transient_failures_that_later_succeeded_are_closed() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    t0 = datetime(2026, 12, 30, 18, 0, tzinfo=TAIPEI)
+    rows = [
+        SimpleNamespace(id=1, task_name="ok_after", failed_at=t0),
+        SimpleNamespace(id=2, task_name="ok_before", failed_at=t0),
+        SimpleNamespace(id=3, task_name="never", failed_at=t0),
+    ]
+    oks = {
+        "sched:last_ok:ok_after": (t0 + timedelta(minutes=1)).astimezone(UTC).isoformat(),
+        "sched:last_ok:ok_before": (t0 - timedelta(minutes=1)).isoformat(),
+    }
+    ledger = SimpleNamespace(r=SimpleNamespace(get=AsyncMock(side_effect=oks.get)))
+    result = MagicMock()
+    result.all.return_value = rows
+    session = SimpleNamespace(execute=AsyncMock(return_value=result), commit=AsyncMock())
+    assert await self_heal._close_recovered_failures(session, ledger) == 1  # type: ignore[arg-type]
+    assert session.execute.await_args_list[1].args[1] == {"ids": [1]}
+    # 補不齊、核對不符（RuntimeError）與程式錯誤必須留給人看
+    assert not {"RuntimeError", "ProgrammingError"} & set(self_heal.TRANSIENT_ERRORS)

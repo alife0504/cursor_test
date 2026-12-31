@@ -304,6 +304,11 @@ async def _run_verify(
     )
     report: dict[str, Any] = {"verified": [], "waiting": [], "resync": {}}
     errors: list[str] = []
+    resync: dict[str, int] = {}  # 任務 → 最大回補天數；多天不符合併成一次重抓
+
+    def collect(task: str, _args: list[Any], kwargs: dict[str, Any], _wait: int) -> None:
+        resync[task] = max(resync.get(task, 0), kwargs["days_back"])
+
     try:
         done = set(await client.hkeys(VERIFIED_KEY))
         async with async_sessionmaker(engine, expire_on_commit=False)() as session:
@@ -333,7 +338,9 @@ async def _run_verify(
                         errors.append(f"連續 {fails} 次無法核對：{day} {exc}")
                     break
                 await client.delete(FETCH_FAIL_KEY)
-                await _settle(client, day, result, now, send, report, errors)
+                await _settle(client, day, result, now, collect, report, errors)
+        for task, days_back in resync.items():
+            send(task, [], {"days_back": days_back}, 0)
     finally:
         await client.aclose()
         await engine.dispose()
@@ -362,10 +369,10 @@ async def _settle(
     errors: list[str],
 ) -> None:
     """依單日結果：確認、等待回補、或重抓。"""
-    # 隔天仍缺就不再等，直接重抓
-    if (now.date() - day).days <= 1 and any(
-        len(r["missing"]) > NOT_READY_RATIO * (r["matched"] + len(r["missing"]) or 1)
-        for r in result.values()
+    # 少量缺檔且已隔天 → 直接重抓；當天、或大半沒資料（剛開機）→ 由 self_heal 整批回補後再核對
+    limit = NOT_READY_RATIO if (now.date() - day).days <= 1 else 0.5
+    if any(
+        len(r["missing"]) > limit * (r["matched"] + len(r["missing"]) or 1) for r in result.values()
     ):
         report["waiting"].append(str(day))
         return
