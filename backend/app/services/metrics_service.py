@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -305,18 +305,16 @@ class MetricsService:
         for i in range(0, len(rows), 1000):
             chunk = rows[i : i + 1000]
             stmt = pg_insert(StockMetrics).values(chunk)
-            # 外部雙源欄位（fm-postgres / FinMind）用 COALESCE 保護：兩源同時短暫失敗時傳入 None，
-            # 若無條件覆寫會把既有好值抹成 NULL → 選股篩選器「PE≤15 / 市值≥X」靜默排除全部股票。
-            # 改為「有新值才覆寫、否則保留既有」；app 自有欄(rsi14/eps_growth/as_of_date)照常更新。
-            _external_cols = ("pe_ratio", "pbr", "dividend_yield", "market_cap")
-            update_set: dict[str, Any] = {}
-            for c in _METRIC_COLS:
-                if c in _external_cols:
-                    update_set[c] = func.coalesce(
-                        getattr(stmt.excluded, c), getattr(StockMetrics, c)
-                    )
-                else:
-                    update_set[c] = getattr(stmt.excluded, c)
+            new = stmt.excluded
+            # 外部來源短暫失敗時傳入 None，直接覆寫會把好值抹成 NULL → 篩選器靜默排除全部股票。
+            # 本益比/淨值比/殖利率出自同一列：三者皆空才是「沒抓到」；只有本益比為空代表公司
+            # 已虧損，必須清掉舊值（2026-12-31：52 檔虧損股仍顯示轉虧前的本益比）。
+            per_cols = ("pe_ratio", "pbr", "dividend_yield")
+            fetched = or_(*(getattr(new, c).is_not(None) for c in per_cols))
+            update_set: dict[str, Any] = {c: getattr(new, c) for c in _METRIC_COLS}
+            for c in per_cols:
+                update_set[c] = case((fetched, getattr(new, c)), else_=getattr(StockMetrics, c))
+            update_set["market_cap"] = func.coalesce(new.market_cap, StockMetrics.market_cap)
             update_set["updated_at"] = text("NOW()")
             stmt = stmt.on_conflict_do_update(index_elements=["symbol"], set_=update_set)
             await self.session.execute(stmt)
