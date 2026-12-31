@@ -155,8 +155,10 @@ async def system_stats(
 
     queue_len: int | None = None
     with contextlib.suppress(Exception):
+        from app.workers.celery_app import QUEUE_KEYS
+
         r = await get_redis(RedisDB.CELERY)
-        queue_len = int(await r.llen("celery"))
+        queue_len = sum([int(await r.llen(k)) for k in QUEUE_KEYS])
 
     return envelope_success(
         {

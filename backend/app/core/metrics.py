@@ -247,9 +247,11 @@ async def collect_runtime_metrics(session: object) -> None:
     # celery 佇列長度（broker redis db=CELERY 的 'celery' list）
     with contextlib.suppress(Exception):
         from app.core.redis_client import RedisDB, get_redis
+        from app.workers.celery_app import QUEUE_KEYS
 
         r = await get_redis(RedisDB.CELERY)
-        CELERY_QUEUE_LENGTH.labels(queue="celery").set(int(await r.llen("celery")))
+        total = sum([int(await r.llen(k)) for k in QUEUE_KEYS])
+        CELERY_QUEUE_LENGTH.labels(queue="celery").set(total)
 
 
 __all__ = [

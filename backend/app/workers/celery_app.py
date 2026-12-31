@@ -77,6 +77,10 @@ celery_app: Celery = Celery(
     ],
 )
 
+PRIORITY_STEPS = (0, 5, 9)
+#: Redis 內各優先級的佇列 key（kombu 命名：優先級 0 為原名）
+QUEUE_KEYS = tuple("celery" if p == 0 else f"celery\x06\x16{p}" for p in PRIORITY_STEPS)
+
 # ─────────── 全域設定（PLAN 14.7 + 14.8） ───────────
 celery_app.conf.update(
     # 時區：beat 用 Asia/Taipei，DB / log 仍 UTC（PLAN 15.5 三層規則）
@@ -94,6 +98,14 @@ celery_app.conf.update(
     # 可靠性：late ack + reject on lost
     task_acks_late=True,
     task_reject_on_worker_lost=True,
+    # 優先順序（Redis：數字小者先取；未指定＝0）。逐檔任務一次數千個，關機多日後開機時會與
+    # 每日行情、自動補洞、使用者分析同時排隊 → 逐檔一律讓路。
+    broker_transport_options={"priority_steps": list(PRIORITY_STEPS)},
+    task_routes={
+        "app.workers.tasks.sync_ohlcv.sync_ohlcv_one": {"priority": 5},
+        "app.workers.tasks.tw_universe.backfill_new_symbol": {"priority": 5},
+        "app.workers.tasks.financial.*_one": {"priority": 9},
+    },
     # Celery 5→6 遷移：明確設定 startup 重連行為，消除 CPendingDeprecationWarning 噪音
     broker_connection_retry_on_startup=True,
     # 不讓 celery 把 app 的 stdout（structlog 直寫）攔截後重貼成 WARNING；
@@ -174,13 +186,9 @@ celery_app.conf.beat_schedule = {
         "task": "app.workers.tasks.news_ingest.ingest_us_news",
         "schedule": crontab(hour="*/3", minute=10),
     },
-    # TW 月營收：每月 11 號（依公司法第 10 號公報，10 日前公告）
-    "tw-monthly-revenue": {
-        "task": "app.workers.tasks.financial.sync_monthly_revenue",
-        "schedule": crontab(hour=9, minute=0, day_of_month=11),
-    },
     # 全市場月營收 bulk（每月 1 次請求）：不受 finmind 本地庫落後影響；11–15 號連跑，
-    # 涵蓋申報期限遇假日順延與晚到的更正。
+    # 涵蓋申報期限（10 日）遇假日順延與晚到的更正。
+    # 不排逐檔版：2,400 個任務抓同一份資料，關機一個月後補跑時塞死佇列（2026-12-31 演練）。
     "tw-monthly-revenue-bulk": {
         "task": "app.workers.tasks.financial.sync_monthly_revenue_bulk_tw",
         "schedule": crontab(hour=9, minute=15, day_of_month="11-15"),

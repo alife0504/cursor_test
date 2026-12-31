@@ -102,3 +102,28 @@ def test_includes_all_task_modules() -> None:
     }
     actual = set(celery_app.conf.include or [])
     assert expected <= actual, f"missing modules: {expected - actual}"
+
+
+def test_per_symbol_tasks_yield_to_everything_else() -> None:
+    """關機一個月後會同時派出數千個逐檔任務；每日行情、補洞、使用者分析必須先跑。"""
+    from kombu.transport.redis import Channel
+
+    def priority(task: str) -> int:
+        name = f"app.workers.tasks.{task}"
+        return int(celery_app.amqp.router.route({}, name).get("priority") or 0)
+
+    assert priority("financial.sync_quarterly_financial_one") == 9
+    assert priority("financial.sync_company_info_one") == 9
+    assert priority("sync_ohlcv.sync_ohlcv_one") == 5
+    for urgent in ("self_heal.self_heal_data", "sync_ohlcv.sync_ohlcv_bulk_tw", "run_analysis"):
+        assert priority(urgent) == 0
+    # 監控用的 key 必須與 kombu 實際使用的一致，否則佇列長度永遠顯示 0
+    from app.workers.celery_app import PRIORITY_STEPS, QUEUE_KEYS
+
+    assert [f"celery{Channel.sep}{p}" for p in PRIORITY_STEPS[1:]] == list(QUEUE_KEYS[1:])
+
+
+def test_no_schedule_fans_out_monthly_revenue_per_symbol() -> None:
+    tasks = {e["task"] for e in celery_app.conf.beat_schedule.values()}
+    assert "app.workers.tasks.financial.sync_monthly_revenue" not in tasks
+    assert "app.workers.tasks.financial.sync_monthly_revenue_bulk_tw" in tasks

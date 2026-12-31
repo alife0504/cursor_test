@@ -33,7 +33,6 @@ logger = get_task_logger(__name__)
 
 # fan-out batch
 TW_FIN_BATCH = 50
-BATCH_COUNTDOWN_STEP = 10
 
 
 def _new_engine_sm():
@@ -331,8 +330,8 @@ async def _async_margin_bulk(days_back: int) -> dict[str, Any]:
     retry_backoff=True,
     retry_backoff_max=60,
     max_retries=3,
-    soft_time_limit=900,
-    time_limit=1200,
+    soft_time_limit=1700,
+    time_limit=1800,
 )
 def sync_stock_metrics_tw() -> dict[str, Any]:
     """刷新 stock_metrics 每檔最新指標快照（PE/殖利率/PBR/市值/RSI/EPS 成長）——選股篩選器用。"""
@@ -447,7 +446,10 @@ async def _fan_out_generic(
     args_builder,
     kwargs_builder,
 ) -> dict[str, Any]:
-    """共用 fan-out：從 stock_list 撈 active symbols 後分批 apply_async。"""
+    """共用 fan-out：從 stock_list 撈 active symbols 後逐檔派送。
+
+    不可帶 countdown：worker 會先把延遲任務全數抓進記憶體，到期時直接執行而繞過佇列優先順序。
+    """
     engine, sm = _new_engine_sm()
     try:
         async with sm() as session:
@@ -467,13 +469,11 @@ async def _fan_out_generic(
     n_batches = 0
     for i in range(0, len(symbols), batch_size):
         chunk = symbols[i : i + batch_size]
-        countdown = (i // batch_size) * BATCH_COUNTDOWN_STEP
         for sym, mkt in chunk:
             celery_app.send_task(
                 task_name,
                 args=args_builder(sym, mkt),
                 kwargs=kwargs_builder(sym, mkt),
-                countdown=countdown,
             )
         n_batches += 1
     logger.info(

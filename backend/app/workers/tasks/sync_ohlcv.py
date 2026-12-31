@@ -39,8 +39,6 @@ logger = get_task_logger(__name__)
 # fan-out 一批的大小（避免 1500 個 task 一瞬間塞 broker queue）
 TW_BATCH_SIZE = 50
 US_BATCH_SIZE = 50
-# 批次間 countdown（秒）— 拉開時間避免 rate-limit
-BATCH_COUNTDOWN_STEP = 5
 
 
 def _new_async_engine_and_sessionmaker():
@@ -295,11 +293,9 @@ async def _async_fan_out_market(
     n_batches = 0
     for i in range(0, len(symbols), batch_size):
         chunk = symbols[i : i + batch_size]
-        countdown = (i // batch_size) * BATCH_COUNTDOWN_STEP
         for sym, mkt in chunk:
             sync_ohlcv_one.apply_async(
                 args=[sym, mkt, days_back],
-                countdown=countdown,
             )
         n_batches += 1
 
@@ -400,7 +396,6 @@ async def _async_sync_trading_calendar() -> dict[str, Any]:
 
 
 __all__ = [
-    "BATCH_COUNTDOWN_STEP",
     "TW_BATCH_SIZE",
     "US_BATCH_SIZE",
     "sync_ohlcv_bulk_tw",
