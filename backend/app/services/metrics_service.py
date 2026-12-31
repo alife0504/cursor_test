@@ -71,6 +71,8 @@ class MetricsService:
         active = await self._active_symbols()
         if not active:
             return {"symbols": 0, "written": 0}
+        # 外部查詢忙碌時可達數分鐘；不結束交易會被 idle_in_transaction 逾時切斷連線
+        await self.session.commit()
 
         per = await self._latest_per(active, gap_days=per_gap_days, use_api=use_api)
         mv = await self._latest_market_value(active, gap_days=per_gap_days, use_api=use_api)

@@ -46,6 +46,9 @@ HOLIDAY_TTL_SECONDS = 7 * 86400
 REPORT_TTL_SECONDS = 90 * 86400
 #: 排程時間過後多久仍沒成功才算漏跑；也是上次派送後的等待時間
 MISSED_GRACE = timedelta(hours=2)
+#: 選股指標的行情計算窗（metrics_service rsi_days=40）與最長執行時間
+METRICS_WINDOW_DAYS = 40
+METRICS_RUNTIME = timedelta(minutes=30)
 #: 任一可連即視為有外網
 PROBE_HOSTS = ("api.finmindtrade.com", "www.sec.gov")
 
@@ -71,6 +74,8 @@ class DailyDataset:
     min_ratio: float = 0.98
     #: 回補天數的參數名
     arg: str = "days_back"
+    #: 這些資料集還在補時先不派（只更新既有列的任務若先跑完，後到的列就漏掉）
+    after: tuple[str, ...] = ()
 
 
 DATASETS: tuple[DailyDataset, ...] = (
@@ -102,6 +107,7 @@ DATASETS: tuple[DailyDataset, ...] = (
         0,
         time(20, 0),
         arg="recent_days",
+        after=("tw_prices", "tw_index"),
     ),
     DailyDataset(
         "tw_institutional",
@@ -222,6 +228,7 @@ async def _heal_daily(
     )
     report: dict[str, Any] = {}
     gave_up: list[str] = []
+    healing: set[str] = set()
     for ds in DATASETS:
         rows = (await session.execute(text(ds.sql), {"since": since})).all()
         missing = find_missing(
@@ -233,18 +240,41 @@ async def _heal_daily(
                 todo.append(d)
             elif ds.calendar != "weekday" and await ledger.first_report(ds.key, d):
                 gave_up.append(f"{ds.key} {d}")
-        if not todo or not await ledger.acquire(ds.key):
+        if not todo:
+            continue
+        healing.add(ds.key)
+        if healing & set(ds.after) or not await ledger.acquire(ds.key):
             continue
         days_back = (now.date() - min(todo)).days + 1
         send(ds.task, {ds.arg: days_back})
         ttl = HOLIDAY_TTL_SECONDS if ds.calendar == "weekday" else ATTEMPT_TTL_SECONDS
         await ledger.record(ds.key, todo, ttl)
         report[ds.key] = {"missing": [str(d) for d in todo], ds.arg: days_back}
+    # 仍有缺漏但本輪未派（冷卻中或等前置資料）→ 寫明，空白結果才代表真的沒有缺漏
+    if pending := sorted(healing - report.keys()):
+        report["pending"] = pending
     return report, gave_up
 
 
+async def _metrics_outdated(session: AsyncSession, ledger: _Ledger, now: datetime) -> bool:
+    """選股指標算完之後，計算窗內又補進日K → RSI 等數值是用不完整的序列算的。"""
+    ok = await ledger.r.get(f"{OK_PREFIX}{_TASKS}.financial.sync_stock_metrics_tw")
+    if not ok:
+        return False
+    last_day = now.date() if now.time() >= time(23, 0) else now.date() - timedelta(days=1)
+    newest = await session.scalar(
+        text(
+            "SELECT max(ingested_at) FROM stock_prices "
+            "WHERE date BETWEEN :since AND :until AND symbol ~ '^[0-9]'"
+        ),
+        {"since": now.date() - timedelta(days=METRICS_WINDOW_DAYS), "until": last_day},
+    )
+    # 成功時間是「結束」時間；扣掉執行時間，避免把同時進行的補寫當成已納入
+    return bool(newest and newest > datetime.fromisoformat(ok) - METRICS_RUNTIME)
+
+
 async def _heal_snapshots(
-    session: AsyncSession, ledger: _Ledger, send: Send, now: datetime
+    session: AsyncSession, ledger: _Ledger, send: Send, now: datetime, prices_ready: bool
 ) -> dict[str, Any]:
     """非逐日資料：交易日曆、選股指標、月營收、美股新聞。"""
     row = (
@@ -267,7 +297,10 @@ async def _heal_snapshots(
         jobs.append(("tw_calendar", f"{_TASKS}.sync_ohlcv.sync_trading_calendar_tw"))
 
     metrics_due = price_day and datetime.combine(price_day, time(23, 0), tzinfo=now.tzinfo) <= now
-    if metrics_due and (metrics_day is None or metrics_day < price_day):
+    if prices_ready and (
+        (metrics_due and (metrics_day is None or metrics_day < price_day))
+        or await _metrics_outdated(session, ledger, now)
+    ):
         jobs.append(("tw_metrics", f"{_TASKS}.financial.sync_stock_metrics_tw"))
 
     if us_news_at is None or now - us_news_at > timedelta(hours=12):
@@ -286,7 +319,6 @@ async def _heal_snapshots(
     }
     if counts.get(year * 12 + month, 0) < 0.7 * counts.get(year * 12 + month - 1, 1):
         jobs.append(("tw_revenue", f"{_TASKS}.financial.sync_monthly_revenue_bulk_tw"))
-        jobs.append(("tw_revenue_growth", f"{_TASKS}.financial.derive_monthly_revenue_growth_tw"))
 
     report: dict[str, Any] = {}
     for key, task in jobs:
@@ -395,7 +427,9 @@ async def run_self_heal(now: datetime | None = None, send: Send = _send) -> dict
         async with async_sessionmaker(engine, expire_on_commit=False)() as session:
             ledger = _Ledger(client)
             report, gave_up = await _heal_daily(session, ledger, send, now)
-            report |= await _heal_snapshots(session, ledger, send, now)
+            busy = {*report, *report.get("pending", [])}
+            prices_ready = not busy & {"tw_prices", "tw_index"}
+            report |= await _heal_snapshots(session, ledger, send, now, prices_ready)
             if missed := await _heal_missed_schedules(ledger, send, now):
                 report["missed_schedules"] = missed
             if closed := await _close_recovered_failures(session, ledger):

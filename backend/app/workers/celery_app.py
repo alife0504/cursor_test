@@ -187,16 +187,11 @@ celery_app.conf.beat_schedule = {
         "schedule": crontab(hour="*/3", minute=10),
     },
     # 全市場月營收 bulk（每月 1 次請求）：不受 finmind 本地庫落後影響；11–15 號連跑，
-    # 涵蓋申報期限（10 日）遇假日順延與晚到的更正。
+    # 涵蓋申報期限（10 日）遇假日順延與晚到的更正。成長率（YoY/MoM/YTD）在同一任務內接著算。
     # 不排逐檔版：2,400 個任務抓同一份資料，關機一個月後補跑時塞死佇列（2026-12-31 演練）。
     "tw-monthly-revenue-bulk": {
         "task": "app.workers.tasks.financial.sync_monthly_revenue_bulk_tw",
         "schedule": crontab(hour=9, minute=15, day_of_month="11-15"),
-    },
-    # 月營收成長率衍生（YoY/MoM/YTD）：排在 bulk 之後
-    "tw-monthly-revenue-growth": {
-        "task": "app.workers.tasks.financial.derive_monthly_revenue_growth_tw",
-        "schedule": crontab(hour=9, minute=30, day_of_month="11-15"),
     },
     # TW 三大法人每日 15:00（盤後 1.5 小時）—— bulk 全市場（逐檔 fan-out 有 IP ban 風險，
     # 且 finmind 未涵蓋者落 twse_openapi 會存 0；bulk 一次抓全市場、標準定義聚合）。

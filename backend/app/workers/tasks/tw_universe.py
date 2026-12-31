@@ -146,15 +146,17 @@ def _send(task: str, args: list[Any], kwargs: dict[str, Any], countdown: int) ->
 
 
 def _send_history(added: dict[str, str], send: Send = _send) -> None:
-    """新標的的歷史日K、季報、公司資料；法人/融資券/還原價由各自的全市場任務補。"""
+    """新標的的歷史日K、季報、公司資料、月營收；法人/融資券/還原價由各自的全市場任務補。"""
     for i, (symbol, market) in enumerate(added.items()):
         wait = i * 6
         send("tw_universe.backfill_new_symbol", [symbol, market], {}, wait)
         send("financial.sync_quarterly_financial_one", [symbol, market], {}, wait)
         send("financial.sync_company_info_one", [symbol], {}, wait)
+        send("financial.sync_monthly_revenue_one", [symbol], {}, wait)
     if added:
         send("financial.sync_institutional_bulk_tw", [], {"days_back": 60}, 60)
         send("financial.sync_margin_bulk_tw", [], {"days_back": 60}, 120)
+        send("financial.derive_monthly_revenue_growth_tw", [], {}, 1800)
 
 
 @celery_app.task(

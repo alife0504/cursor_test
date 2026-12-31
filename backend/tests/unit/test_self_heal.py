@@ -107,7 +107,10 @@ async def test_sixteen_day_outage_is_backfilled_from_first_missing_day() -> None
     report, gave_up = await _heal_daily(
         FakeSession(outage), ledger, lambda t, k: sent.update({t: k}), NOW
     )
-    assert set(report) == {d.key for d in DATASETS}
+    # 還原價只更新既有列：日K還在補時先不派，但要列為未完成
+    assert set(report) == {d.key for d in DATASETS} - {"tw_adjusted"} | {"pending"}
+    assert report["pending"] == ["tw_adjusted"]
+    assert not any("adjusted" in t for t in sent)
     assert not gave_up
     institutional = sent["app.workers.tasks.financial.sync_institutional_bulk_tw"]
     assert NOW.date() - timedelta(days=institutional["days_back"]) < date(2026, 12, 8)
@@ -124,8 +127,9 @@ async def test_cooldown_then_give_up_reported_once() -> None:
 
     await tick()
     first = len(sent)
-    await tick()
+    report, _ = await _heal_daily(session, ledger, lambda t, _k: sent.append(t), NOW)
     assert len(sent) == first  # 冷卻中不重派
+    assert "tw_prices" in report["pending"]  # 也不可回報成「沒有缺漏」
     for _ in range(2):
         ledger.cooling.clear()
         await tick()
@@ -246,3 +250,34 @@ async def test_only_transient_failures_that_later_succeeded_are_closed() -> None
     assert session.execute.await_args_list[1].args[1] == {"ids": [1]}
     # 補不齊、核對不符（RuntimeError）與程式錯誤必須留給人看
     assert not {"RuntimeError", "ProgrammingError"} & set(self_heal.TRANSIENT_ERRORS)
+
+
+async def test_adjusted_runs_once_prices_are_complete() -> None:
+    """2026-12-31 演練：還原價與日K同時補，途中才寫入的 8,685 列沒有還原價。"""
+
+    class OnlyAdjustedMissing(FakeSession):
+        async def execute(self, stmt: Any, params: dict[str, Any]) -> FakeResult:
+            full = "adjusted_close" not in str(stmt)
+            return await FakeSession(set() if full else self.outage).execute(stmt, params)
+
+    sent: list[str] = []
+    report, _ = await _heal_daily(
+        OnlyAdjustedMissing({date(2026, 12, 9)}), FakeLedger(), lambda t, _k: sent.append(t), NOW
+    )
+    assert set(report) == {"tw_adjusted"} and len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("newest_after_ok", "outdated"),
+    [(timedelta(hours=1), True), (timedelta(minutes=-5), True), (timedelta(hours=-2), False)],
+)
+async def test_metrics_recomputed_when_prices_arrive_later(
+    newest_after_ok: timedelta, outdated: bool
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    ok = NOW - timedelta(hours=5)
+    ledger = SimpleNamespace(r=SimpleNamespace(get=AsyncMock(return_value=ok.isoformat())))
+    session = SimpleNamespace(scalar=AsyncMock(return_value=ok + newest_after_ok))
+    assert await self_heal._metrics_outdated(session, ledger, NOW) is outdated  # type: ignore[arg-type]

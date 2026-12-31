@@ -569,8 +569,8 @@ async def _async_derive_revenue_growth(since_year: int | None) -> dict[str, Any]
     retry_backoff_max=120,
     retry_jitter=True,
     max_retries=3,
-    soft_time_limit=300,
-    time_limit=420,
+    soft_time_limit=900,
+    time_limit=1200,
 )
 def sync_monthly_revenue_bulk_tw(months_back: int = 3) -> dict[str, Any]:
     """全市場月營收（FinMind API，每月 1 次請求），補本地庫落後時缺的最新月份。"""
@@ -583,6 +583,8 @@ async def _async_monthly_revenue_bulk(months_back: int) -> dict[str, Any]:
         async with sm() as session:
             service = DataPipelineService(sources_by_kind=get_tw_sources(settings), session=session)
             written = await service.sync_monthly_revenue_bulk(months_back=months_back)
+        # 成長率必須在營收寫入之後算；分開排程在補跑時會同時執行而算到舊資料
+        await _async_derive_revenue_growth(None)
         return {"months_back": months_back, "written": int(written)}
     finally:
         await engine.dispose()
