@@ -281,3 +281,34 @@ async def test_metrics_recomputed_when_prices_arrive_later(
     ledger = SimpleNamespace(r=SimpleNamespace(get=AsyncMock(return_value=ok.isoformat())))
     session = SimpleNamespace(scalar=AsyncMock(return_value=ok + newest_after_ok))
     assert await self_heal._metrics_outdated(session, ledger, NOW) is outdated  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("newest", "synced_hours_ago", "unknown"),
+    [
+        (NOW.date() - timedelta(days=30), 24 * 30, True),  # 關機一個月剛開機
+        (NOW.date() - timedelta(days=30), None, True),
+        (NOW.date() - timedelta(days=9), 1, False),  # 春節連假：剛同步過，確實沒有新交易日
+        (NOW.date(), 24 * 30, False),
+    ],
+)
+async def test_calendar_unknown(newest: date, synced_hours_ago: int | None, unknown: bool) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    ok = None if synced_hours_ago is None else NOW - timedelta(hours=synced_hours_ago)
+    ledger = SimpleNamespace(r=SimpleNamespace(get=AsyncMock(return_value=ok and ok.isoformat())))
+    session = SimpleNamespace(scalar=AsyncMock(return_value=newest))
+    assert await self_heal._calendar_unknown(session, ledger, NOW) is unknown  # type: ignore[arg-type]
+
+
+async def test_price_dependent_jobs_wait_for_prices() -> None:
+    metrics = FIN + "sync_stock_metrics_tw"
+    ledger = FakeLedger()
+    old = NOW - timedelta(days=30)
+    ledger.runs[metrics] = (old, None)
+    sent: list[str] = []
+    await _heal_missed_schedules(ledger, lambda t, _k: sent.append(t), NOW, prices_ready=False)
+    assert metrics not in sent
+    await _heal_missed_schedules(ledger, lambda t, _k: sent.append(t), NOW, prices_ready=True)
+    assert metrics in sent

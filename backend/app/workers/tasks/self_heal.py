@@ -39,7 +39,8 @@ logger = get_task_logger(__name__)
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 LOOKBACK_DAYS = 60
-COOLDOWN_SECONDS = 3600
+#: 略短於 1 小時：每 10 分鐘檢查一次，剛好 3600 秒會差幾秒錯過而多等一輪
+COOLDOWN_SECONDS = 3500
 MAX_ATTEMPTS = 3
 ATTEMPT_TTL_SECONDS = 86400
 HOLIDAY_TTL_SECONDS = 7 * 86400
@@ -56,6 +57,14 @@ _TASKS = "app.workers.tasks"
 #: 補跑範圍：資料同步任務（不含清理、稽核與本任務）
 _DATA_TASKS = tuple(
     f"{_TASKS}.{m}." for m in ("sync_ohlcv", "adjusted", "financial", "news_ingest", "tw_universe")
+)
+
+
+_CALENDAR_TASK = f"{_TASKS}.sync_ohlcv.sync_trading_calendar_tw"
+#: 以日K為輸入的任務：日K補齊前不補跑（由 tw_adjusted / tw_metrics 的檢查接手）
+_NEEDS_PRICES = (
+    f"{_TASKS}.financial.sync_stock_metrics_tw",
+    f"{_TASKS}.adjusted.sync_adjusted_close_tw",
 )
 
 
@@ -256,6 +265,27 @@ async def _heal_daily(
     return report, gave_up
 
 
+def _last_weekday(now: datetime) -> date:
+    day = now.date() if now.time() >= time(16, 0) else now.date() - timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+async def _calendar_unknown(session: AsyncSession, ledger: _Ledger, now: datetime) -> bool:
+    """日曆落後且近期沒有成功同步過 → 還看不出日K缺哪些天。
+
+    只看日期會把連假（日曆本來就沒有新日子）誤判成落後，春節期間會一直等下去。
+    """
+    newest = await session.scalar(
+        text("SELECT max(date) FROM trading_calendar WHERE market = 'TW'")
+    )
+    if newest and newest >= _last_weekday(now):
+        return False
+    ok = await ledger.r.get(OK_PREFIX + _CALENDAR_TASK)
+    return not ok or now - datetime.fromisoformat(ok) > timedelta(hours=12)
+
+
 async def _metrics_outdated(session: AsyncSession, ledger: _Ledger, now: datetime) -> bool:
     """選股指標算完之後，計算窗內又補進日K → RSI 等數值是用不完整的序列算的。"""
     ok = await ledger.r.get(f"{OK_PREFIX}{_TASKS}.financial.sync_stock_metrics_tw")
@@ -290,11 +320,8 @@ async def _heal_snapshots(
     calendar_day, price_day, metrics_day, us_news_at = row
     jobs: list[tuple[str, str]] = []
 
-    last_weekday = now.date() if now.time() >= time(16, 0) else now.date() - timedelta(days=1)
-    while last_weekday.weekday() >= 5:
-        last_weekday -= timedelta(days=1)
-    if calendar_day is None or calendar_day < last_weekday:
-        jobs.append(("tw_calendar", f"{_TASKS}.sync_ohlcv.sync_trading_calendar_tw"))
+    if calendar_day is None or calendar_day < _last_weekday(now):
+        jobs.append(("tw_calendar", _CALENDAR_TASK))
 
     metrics_due = price_day and datetime.combine(price_day, time(23, 0), tzinfo=now.tzinfo) <= now
     if prices_ready and (
@@ -325,6 +352,8 @@ async def _heal_snapshots(
         if await ledger.acquire(key):
             send(task, {})
             report[key] = "dispatched"
+        else:
+            report.setdefault("pending", []).append(key)
     return report
 
 
@@ -336,11 +365,15 @@ def is_missed(schedule: crontab, last_ok: datetime, now: datetime) -> bool:
     return bool(shifted.is_due(last_ok.astimezone(TAIPEI)).is_due)
 
 
-async def _heal_missed_schedules(ledger: _Ledger, send: Send, now: datetime) -> list[str]:
+async def _heal_missed_schedules(
+    ledger: _Ledger, send: Send, now: datetime, prices_ready: bool = True
+) -> list[str]:
     """補跑「排程時間已過、卻沒有成功」的任務。"""
     out: list[str] = []
     for task, schedule in scheduled_tasks().items():
         if not task.startswith(_DATA_TASKS):
+            continue
+        if not prices_ready and task in _NEEDS_PRICES:
             continue
         ok, sent = await ledger.last_run(task, now)
         if not is_missed(schedule, ok, now) or (sent and now - sent < MISSED_GRACE):
@@ -428,9 +461,15 @@ async def run_self_heal(now: datetime | None = None, send: Send = _send) -> dict
             ledger = _Ledger(client)
             report, gave_up = await _heal_daily(session, ledger, send, now)
             busy = {*report, *report.get("pending", [])}
-            prices_ready = not busy & {"tw_prices", "tw_index"}
-            report |= await _heal_snapshots(session, ledger, send, now, prices_ready)
-            if missed := await _heal_missed_schedules(ledger, send, now):
+            prices_ready = not busy & {"tw_prices", "tw_index"} and not await _calendar_unknown(
+                session, ledger, now
+            )
+            snapshots = await _heal_snapshots(session, ledger, send, now, prices_ready)
+            pending = report.pop("pending", []) + snapshots.pop("pending", [])
+            report |= snapshots
+            if pending:
+                report["pending"] = pending
+            if missed := await _heal_missed_schedules(ledger, send, now, prices_ready):
                 report["missed_schedules"] = missed
             if closed := await _close_recovered_failures(session, ledger):
                 logger.info("self_heal.closed_recovered count=%d", closed)
